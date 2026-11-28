@@ -2138,6 +2138,16 @@ class XStore {
         // it; while a removal runs nothing re-creates its files. Returns -1 (errno ENOENT when refused).
         static int OpenDataFile(const std::string &target_file);
 
+        // Whether a client's string can be one component of a path under the data store. Anything else could name the store itself or a directory
+        // outside it, or the same files under a second spelling, which would miss the range locks and caches keyed by the first.
+    public:
+        [[nodiscard]] static bool ValidPathComponent(std::string_view name) {
+            return !name.empty() && name != "." && name != ".." && name.find_first_of(std::string_view("/\0", 2)) == std::string_view::npos;
+        }
+        // A database name, upper-cased: also not the WAL's directory, which lies beside the databases.
+        [[nodiscard]] static bool ValidDbName(std::string_view name) { return ValidPathComponent(name) && name != XStoreTunables::WAL_DIR_NAME; }
+
+    private:
         // Joins base and child with exactly one '/' between them, regardless
         // of whether base already happens to end with one -- the single
         // place path-join logic lives, so no directory-path member needs to

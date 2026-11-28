@@ -229,6 +229,8 @@ bool XStore::GetOrLoadCfg(const std::string &db_name, const std::string &db_base
         return true;
     }
 
+    // Here, on the miss: only names that passed are ever cached.
+    if (!ValidDbName(db_name)) return false;
     const std::string cfg_path = JoinPath(db_base_path, db_name + ".CFG");
     if (!std::filesystem::exists(cfg_path)) return false;
     const xstore::config::LoadStatus status = xstore::config::Load(cfg_path, &cfg_out);
@@ -1029,6 +1031,13 @@ XStore_Proto::CreateDB_REP XStore::CreateDB(std::string_view db_name_view, XStor
     // of the old by-value-copy-then-transform-in-place's two passes.
     const std::string &db_name = UpperCaseInto(db_name_view);
 
+    if (!ValidDbName(db_name)) {
+        create_db_status = fmt::format("[CREATE DB] [DB: {}] - Invalid DB name", db_name);
+        SetTaggedStatus(to_return.mutable_createdbstatus(), "[WARNING] ", create_db_status);
+        spdlog::warn(create_db_status);
+        return to_return;
+    }
+
     if (row_length < 4) {
         create_db_status = fmt::format("[CREATE DB] [DB: {}] - Row length must be >= 4", db_name);
         SetTaggedStatus(to_return.mutable_createdbstatus(), "[WARNING] ", create_db_status);
@@ -1165,6 +1174,14 @@ XStore_Proto::RemoveDB_REP XStore::RemoveDB(std::string_view db_name_view) {
     // Ensure dbName string is all capitalized
     const std::string &db_name = UpperCaseInto(db_name_view);
 
+    // Before the name becomes a path: "" would be the data store itself, ".." the directory it lies in.
+    if (!ValidDbName(db_name)) {
+        remove_status = fmt::format("[REMOVE DB] [DB: {}] - Invalid DB name", db_name);
+        SetTaggedStatus(to_return.mutable_removestatus(), "[WARNING] ", remove_status);
+        spdlog::warn(remove_status);
+        return to_return;
+    }
+
     // Location of DB
     std::string db_loc = JoinPath(data_store_dir, db_name);
 
@@ -1260,7 +1277,7 @@ XStore_Proto::RemoveDBFiles_REP XStore::RemoveDBFiles(XStore_Proto::RemoveDBFile
     // Location of DB
     std::string db_loc = JoinPath(data_store_dir, db_name);
 
-    if (!std::filesystem::exists(db_loc)) {
+    if (!ValidDbName(db_name) || !std::filesystem::exists(db_loc)) {
         for (int i = 0; i < proto_from_client->filename_size(); i++) {
             remove_status = fmt::format("[REMOVE DB FILES] [DB: {}] -- Unable to remove {}", db_name, proto_from_client->filename(i));
             SetTaggedStatus(to_return.add_removestatus(), "[WARNING] ", remove_status)->append(proto_from_client->filename(i));
@@ -1315,7 +1332,8 @@ XStore_Proto::RemoveDBFiles_REP XStore::RemoveDBFiles(XStore_Proto::RemoveDBFile
         // inside this DB's directory -- reject anything with a path separator
         // (e.g. "../other.CFG") so a crafted request can't escape DbLoc and
         // delete arbitrary files elsewhere on disk.
-        if (file_name.find('/') != std::string::npos) {
+        // A NUL would end the path early, past the name checks below.
+        if (!ValidPathComponent(file_name)) {
             std::string err_msg = fmt::format("[REMOVE DB FILES] [DB: {}] - Invalid file name {}", db_name, file_name);
             SetTaggedStatus(to_return.add_removestatus(), "[WARNING] ", err_msg);
             spdlog::warn(err_msg);

@@ -12,6 +12,7 @@ add_executable(xstore_tests
         integration/XStoreWalTest.cpp
         integration/XStoreZoneMapTest.cpp
         integration/XStoreCrc32cTest.cpp
+        integration/XStoreDbNameTest.cpp
         integration/XStoreRowLayoutTest.cpp
         integration/XStoreConfigTest.cpp
         integration/XStoreSchemaCfgTest.cpp
