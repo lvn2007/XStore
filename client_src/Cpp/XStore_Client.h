@@ -41,6 +41,7 @@
 #include <zmq.hpp>
 #include <zmq_addon.hpp>
 #include "XStore.pb.h"
+#include "XStore_WireFrame.h"
 
 // ======================================================================================================================================
 // Part 1 of 3: a load-aware job runner (namespace xstore_client). Knows nothing about XStore, ZMQ or protobuf: lift this part as is for
@@ -1129,6 +1130,40 @@ namespace xstore_fdata {
   inline XStore_Proto::FData Bytes(std::string v)     { XStore_Proto::FData f; f.set_bytesdata(std::move(v));  return f; }
 }
 
+namespace xstore_client {
+
+// Wire compression (docs/superpowers/specs/2026-11-22-wire-compression-design.md). kOn: a bulk request of at least xstore_wire::MIN_COMPRESS_BYTES is sent
+// as a zstd frame and the server is asked to compress big reply chunks, when the server advertised zstd in its ping reply. The default is kOff
+// (the `auto` policy that decides by measuring is a later stage); XSTORE_COMPRESSION=on changes the default of every client of the process.
+enum class Compression { kOff, kOn };
+
+[[nodiscard]] inline Compression CompressionFromEnv() {
+    const char *env = std::getenv("XSTORE_COMPRESSION");
+    return env != nullptr && std::string_view(env) == "on" ? Compression::kOn : Compression::kOff;
+}
+
+// What this client's compressed frames added up to (frames only; messages sent raw are not counted).
+struct WireStats {
+    uint64_t requests_compressed = 0;
+    uint64_t request_raw_bytes = 0;
+    uint64_t request_wire_bytes = 0;
+    uint64_t replies_compressed = 0;
+    uint64_t reply_raw_bytes = 0;
+    uint64_t reply_wire_bytes = 0;
+
+    WireStats &operator+=(const WireStats &other) {
+        requests_compressed += other.requests_compressed;
+        request_raw_bytes += other.request_raw_bytes;
+        request_wire_bytes += other.request_wire_bytes;
+        replies_compressed += other.replies_compressed;
+        reply_raw_bytes += other.reply_raw_bytes;
+        reply_wire_bytes += other.reply_wire_bytes;
+        return *this;
+    }
+};
+
+}  // namespace xstore_client
+
 class XStoreClient {
  private:
   zmq::context_t ctx;
@@ -1156,6 +1191,14 @@ class XStoreClient {
 
   // The size above which a BatchInsert is sent as several requests. See BatchInsert and SetMaxRequestBytes.
   size_t max_request_bytes_ = 512ull << 20;
+
+  // Wire compression: the policy, the zstd level of this client's requests, and what the server advertised in its last ping reply (learned
+  // lazily, once per connection, only when the policy is on).
+  xstore_client::Compression compression_ = xstore_client::CompressionFromEnv();
+  int compression_level_ = xstore_wire::DEFAULT_LEVEL;
+  uint32_t server_codecs_ = 0;
+  bool codecs_known_ = false;
+  xstore_client::WireStats wire_stats_;
 
   // What a stream socket needs to be (re)created, and the socket itself: a DEALER used by the calls that return rows, made on the first such
   // call. A REQ socket delivers one multipart reply, whole, so it cannot show a chunk before the last is in; a DEALER receives a reply sent
@@ -1185,6 +1228,67 @@ class XStoreClient {
       }
   }
 
+  // The codecs this client may use now: nothing with the policy off; with it on, what the server advertised (one ping to learn it).
+  [[nodiscard]] uint32_t WireCodecsToUse() {
+      if (compression_ != xstore_client::Compression::kOn) return 0;
+      if (!codecs_known_) Ping();
+      return server_codecs_ & xstore_wire::CODEC_MASK_ZSTD;
+  }
+
+  // A request body as it goes on the wire: a frame when it qualifies and shrinks, the body itself otherwise (also when the frame buffer cannot
+  // be allocated: compression is an optimisation, never a reason to fail the call).
+  zmq::message_t CompressedOrSame(zmq::message_t &&body) {
+      if (compression_ != xstore_client::Compression::kOn || body.size() < xstore_wire::MIN_COMPRESS_BYTES || body.size() > xstore_wire::MAX_RAW_BYTES)
+          return std::move(body);   // over MAX_RAW_BYTES the server would refuse the frame: raw, before FrameBound allocates
+      if ((WireCodecsToUse() & xstore_wire::CODEC_MASK_ZSTD) == 0) return std::move(body);
+      std::unique_ptr<std::string> frame;
+      try {
+          frame = std::make_unique<std::string>();
+          frame->resize_and_overwrite(xstore_wire::FrameBound(body.size()), [&](char *out, size_t capacity) {
+              return xstore_wire::Compress(body.data(), body.size(), compression_level_, out, capacity);
+          });
+      } catch (const std::bad_alloc &) {
+          return std::move(body);
+      }
+      if (frame->empty()) return std::move(body);
+      ++wire_stats_.requests_compressed;
+      wire_stats_.request_raw_bytes += body.size();
+      wire_stats_.request_wire_bytes += frame->size();
+      std::string *owned = frame.get();
+      zmq::message_t message(owned->data(), owned->size(), [](void *, void *hint) { delete static_cast<std::string *>(hint); }, owned);
+      (void)frame.release();   // the message owns it now: freed when ZeroMQ is done with it
+      return message;
+  }
+
+  // A message of a reply this client asked to be compressed (accepted_codecs != 0) may be one frame [0x00][codec][raw_len][payload]; it is
+  // replaced by its decoded bytes before the fragments are cut from it. A streamed message carries exactly one frame, so only the sole frame
+  // of a message is looked at. A frame with a codec not asked for, a size over MAX_RAW_BYTES, a raw_len its payload contradicts, or a payload
+  // that does not decode to exactly raw_len bytes fails the call (runtime_error; the caller drops the stream socket). An empty frame (raw_len 0)
+  // is refused too, stricter than the codec, which decodes one: harmless, the server never frames an empty chunk.
+  void InflateFrame(zmq::message_t &frame, uint32_t accepted_codecs) {
+      if (accepted_codecs == 0 || frame.size() == 0 || *frame.data<uint8_t>() != xstore_wire::FRAME_MARK) return;
+      xstore_wire::Header header;
+      if (xstore_wire::ParseHeader(frame.data(), frame.size(), accepted_codecs, xstore_wire::MAX_RAW_BYTES, header) != xstore_wire::Status::kOk ||
+          header.raw_len == 0 || xstore_wire::CheckContentSize(frame.data(), frame.size(), header) != xstore_wire::Status::kOk) {
+          throw std::runtime_error("XStore_Client: a reply frame has an invalid compression header");
+      }
+      // Constructed inside the try, never rebuild(): a failed zmq_msg_init_size leaves the message with a NULL content that its destructor
+      // dereferences (libzmq 4.3.5 msg_t::close), so a half-built message must never be destroyed.
+      std::optional<zmq::message_t> raw;
+      try {
+          raw.emplace(header.raw_len);
+      } catch (const zmq::error_t &) {   // out of memory: the client's usual error, not ZeroMQ's
+          throw std::runtime_error("XStore_Client: no memory for a compressed reply frame of " + std::to_string(header.raw_len) + " bytes");
+      }
+      if (xstore_wire::Decompress(frame.data(), frame.size(), header, raw->data()) != xstore_wire::Status::kOk) {
+          throw std::runtime_error("XStore_Client: a compressed reply frame is corrupt");
+      }
+      ++wire_stats_.replies_compressed;
+      wire_stats_.reply_raw_bytes += header.raw_len;
+      wire_stats_.reply_wire_bytes += frame.size();
+      frame = std::move(*raw);
+  }
+
   // Sends the request on the REQ socket and leaves the reply's frames in recv_buf.
   void Exchange(XStore_Proto::Request &to_server) {
       if (timeout_ms_ >= 0) to_server.set_timeoutms(static_cast<uint32_t>(timeout_ms_));
@@ -1193,7 +1297,8 @@ class XStoreClient {
 
   // The same for a request already serialized (a BatchInsert encoded straight from the caller's rows).
   void ExchangeMessage(zmq::message_t &&z_out) {
-      if (!sock.send(z_out, zmq::send_flags::none)) {
+      zmq::message_t wire_body = CompressedOrSame(std::move(z_out));
+      if (!sock.send(wire_body, zmq::send_flags::none)) {
           throw std::runtime_error("XStore_Client: send failed/timed out");
       }
 
@@ -1292,7 +1397,8 @@ class XStoreClient {
                       more = false;
                       break;
                   }
-                  if (!socket.send(zmq::message_t(), zmq::send_flags::sndmore) || !socket.send(*body, zmq::send_flags::none)) {
+                  zmq::message_t wire_body = CompressedOrSame(std::move(*body));
+                  if (!socket.send(zmq::message_t(), zmq::send_flags::sndmore) || !socket.send(wire_body, zmq::send_flags::none)) {
                       throw std::runtime_error("XStore_Client: send failed/timed out");
                   }
                   ++outstanding;
@@ -1350,6 +1456,11 @@ class XStoreClient {
       }
       XStoreClient helper(server_addr_, server_port_, timeout_ms_, /*warmup_on_init=*/false, curve_auth_);
       helper.threads_ = threads_;
+      helper.compression_ = compression_;   // or the prefetched windows would silently go raw
+      helper.compression_level_ = compression_level_;
+      (void)WireCodecsToUse();   // learn the codecs here (one ping at most per client, none with the policy off), so the helper need not ping
+      helper.server_codecs_ = server_codecs_;
+      helper.codecs_known_ = codecs_known_;
       const size_t saved_budget = memory_budget_;
       const std::optional<size_t> budget =
           xstore_client::MemoryBudgetBytes(memory_budget_, memory_budget_ == 0 ? xstore_client::AvailableMemoryBytes() : std::nullopt, 0.95);
@@ -1362,6 +1473,12 @@ class XStoreClient {
           size_t value;
           ~Restore() { target = value; }
       } restore{memory_budget_, saved_budget};
+      // The helper's frames count as this client's. Declared before `next`, so it runs after the last window's call has ended, also on a throw.
+      struct MergeStats {
+          xstore_client::WireStats &into;
+          const xstore_client::WireStats &from;
+          ~MergeStats() { into += from; }
+      } merge_stats{wire_stats_, helper.wire_stats_};
       XStoreClient *clients[2] = {this, &helper};
       auto launch = [&](const Window &w, uint64_t number) {
           return std::async(std::launch::async, [&, w, number] { return fetch(*clients[number % 2], w.first, w.count); });
@@ -1471,13 +1588,15 @@ class XStoreClient {
 
   // One message of a reply: [delimiter][frame...]. Appends the frames to stream_buf_ and `fragments`; true when this was the reply's last
   // message (empty delimiter, like a REQ socket's -- which is also what a server that does not stream sends, the whole reply in one message).
-  bool RecvStreamMessage(zmq::socket_t &socket, FragmentList &fragments) {
+  // accepted_codecs: what the request asked the server to compress with (0: nothing, every frame is taken as it is), see InflateFrame.
+  bool RecvStreamMessage(zmq::socket_t &socket, FragmentList &fragments, uint32_t accepted_codecs = 0) {
       zmq::message_t delimiter;
       if (!socket.recv(delimiter, zmq::recv_flags::none)) throw std::runtime_error("XStore_Client: recv failed/timed out");
-      for (bool more = delimiter.more(); more;) {
+      for (bool more = delimiter.more(), first = true; more; first = false) {
           stream_buf_.emplace_back();
           if (!socket.recv(stream_buf_.back(), zmq::recv_flags::none)) throw std::runtime_error("XStore_Client: recv failed/timed out");
           more = stream_buf_.back().more();
+          if (first && !more) InflateFrame(stream_buf_.back(), accepted_codecs);
           fragments.push_back({stream_buf_.back().data(), stream_buf_.back().size()});
       }
       return delimiter.size() == 0;
@@ -1490,6 +1609,9 @@ class XStoreClient {
   xstore_client::ArenaReply<RepT> SendRecvOnArena(XStore_Proto::Request &to_server) {
       to_server.set_streamok(true);
       if (timeout_ms_ >= 0) to_server.set_timeoutms(static_cast<uint32_t>(timeout_ms_));
+      // May ping on the REQ socket (learning the codecs), before this call's send: the stream socket is untouched.
+      const uint32_t reply_codecs = WireCodecsToUse();
+      if (reply_codecs != 0) to_server.set_acceptcodecs(reply_codecs);
       try {
           zmq::socket_t &socket = StreamSocket();
           zmq::message_t z_out = xstore_client::SerializeRequest(to_server);
@@ -1499,7 +1621,7 @@ class XStoreClient {
 
           stream_buf_.clear();
           FragmentList fragments;
-          bool last = RecvStreamMessage(socket, fragments);
+          bool last = RecvStreamMessage(socket, fragments, reply_codecs);
           if (last) {
               auto reply = ParseOnArena<RepT>(fragments);
               stream_buf_.clear();
@@ -1526,7 +1648,7 @@ class XStoreClient {
                       std::to_string(*budget) + "-byte memory budget and was stopped; ask for a narrower range, or raise or lift the limit with SetMemoryBudget");
               }
               if (last) break;
-              last = RecvStreamMessage(socket, fragments);
+              last = RecvStreamMessage(socket, fragments, reply_codecs);
           }
           if (!parser.Finish()) xstore_client::ParseFragmentsSerially(fragments, *from_server);
           stream_buf_.clear();
@@ -1555,6 +1677,19 @@ class XStoreClient {
   // The most bytes one BatchInsert request may hold before the batch is split into several (default 512 MiB; protobuf's own limit is 2 GB).
   // Smaller parts cost a round trip each; bigger ones need more client and server memory at once.
   void SetMaxRequestBytes(size_t bytes) { max_request_bytes_ = std::max<size_t>(1, bytes); }
+
+  // Wire compression of bulk requests and row replies (see xstore_client::Compression). `zstd_level` applies to this client's requests (1 is a good
+  // default; -5 is faster and compresses less, 3 compresses more and is slower: see the bake-off in the wire compression spec).
+  // The server's codecs are learned by a Ping (Warmup, or the first call that could compress) and kept until Reconnect(). Should ZeroMQ
+  // reconnect on its own to a different, older server at the same endpoint, they go stale until the next Reconnect(); such a server refuses the
+  // frames, it does not misread them.
+  void SetCompression(xstore_client::Compression mode, int zstd_level = xstore_wire::DEFAULT_LEVEL) {
+      compression_ = mode;
+      compression_level_ = zstd_level;
+  }
+
+  // The bytes of the compressed frames this client sent and received so far.
+  [[nodiscard]] xstore_client::WireStats WireStatsSnapshot() const { return wire_stats_; }
 
 
   // timeoutMs < 0 (default) blocks forever, matching the previous behavior.
@@ -1602,6 +1737,7 @@ class XStoreClient {
       server_port_ = std::string(server_port);
       endpoint_ = fmt::format("tcp://{}:{}", server_addr, server_port);
       sock.connect(endpoint_);
+      codecs_known_ = false;   // maybe another server: learn its codecs again
       if (warmup_on_init) {
           Warmup();
       }
@@ -1621,7 +1757,9 @@ class XStoreClient {
   void Ping() {
       XStore_Proto::Request to_server;
       to_server.mutable_ping()->set_rtype(XStore_Proto::PING);
-      SendRecv<XStore_Proto::Ping_REP>(to_server);
+      const XStore_Proto::Ping_REP reply = SendRecv<XStore_Proto::Ping_REP>(to_server);
+      server_codecs_ = reply.wirecodecs();   // 0 from a server older than wire compression
+      codecs_known_ = true;
   }
 
   // ==== INFO ====

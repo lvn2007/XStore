@@ -418,6 +418,36 @@ include_directories(src)
 # ------------------------------------------------------------------
 # Libraries
 # ------------------------------------------------------------------
+# --- zstd (wire compression, and the frozen blocks of the cold-block compression project) ---
+# Static, fetched by default (the research host has only libzstd.so.1, no zstd.h). -DXSTORE_FETCH_ZSTD=OFF uses the system libzstd-dev.
+# Behind a machine with no network: -DFETCHCONTENT_SOURCE_DIR_ZSTD=<extracted zstd-1.5.6 tree>.
+option(XSTORE_FETCH_ZSTD "Fetch & build zstd from source instead of a system install" ON)
+if(NOT TARGET xstore_zstd)
+    if(XSTORE_FETCH_ZSTD)
+        FetchContent_Declare(
+                zstd
+                URL https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz
+                DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+                SOURCE_SUBDIR build/cmake
+        )
+        set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+        set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        set(ZSTD_BUILD_CONTRIB OFF CACHE BOOL "" FORCE)
+        set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+        set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
+        set(ZSTD_LEGACY_SUPPORT OFF CACHE BOOL "" FORCE)
+        FetchContent_MakeAvailable(zstd)
+        add_library(xstore_zstd INTERFACE)
+        target_link_libraries(xstore_zstd INTERFACE libzstd_static)
+        target_include_directories(xstore_zstd INTERFACE ${zstd_SOURCE_DIR}/lib)
+    else()
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(XSTORE_ZSTD REQUIRED IMPORTED_TARGET libzstd)
+        add_library(xstore_zstd INTERFACE)
+        target_link_libraries(xstore_zstd INTERFACE PkgConfig::XSTORE_ZSTD)
+    endif()
+endif()
+
 # The core is one static lib, not the same ~15 sources pasted into every
 # executable: before this refactor each consumer (XStore, xstore_tests,
 # xstore_network_tests, xstore_perf_tests) compiled its own copy of the
@@ -483,7 +513,7 @@ add_library(xstore_core STATIC
         ${PROTO_SRCS} ${PROTO_HDRS})
 # zmq: XStore_SysStats.cpp (in this library) includes zmq.hpp -> <zmq.h>. Without this link the fetched libzmq's
 # include directory is not on xstore_core's path, and a machine without the system libzmq3-dev cannot compile it.
-target_link_libraries(xstore_core PUBLIC protobuf::libprotobuf moodycamel Threads::Threads "stdc++fs" zmq indicators::indicators)
+target_link_libraries(xstore_core PUBLIC protobuf::libprotobuf moodycamel Threads::Threads "stdc++fs" zmq indicators::indicators xstore_zstd)
 if(TARGET absl::log_internal_check_op)
     target_link_libraries(xstore_core PUBLIC absl::log_internal_check_op)
 endif()

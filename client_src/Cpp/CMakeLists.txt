@@ -49,11 +49,42 @@ add_library(XStoreClientProto STATIC ${XSTORE_CLIENT_PROTO_SRCS} ${XSTORE_CLIENT
 target_link_libraries(XStoreClientProto PUBLIC protobuf::libprotobuf)
 target_include_directories(XStoreClientProto PUBLIC "${CMAKE_CURRENT_BINARY_DIR}")
 
+include(FetchContent)
+# --- zstd (wire compression, and the frozen blocks of the cold-block compression project) ---
+# Static, fetched by default (the research host has only libzstd.so.1, no zstd.h). -DXSTORE_FETCH_ZSTD=OFF uses the system libzstd-dev.
+# Behind a machine with no network: -DFETCHCONTENT_SOURCE_DIR_ZSTD=<extracted zstd-1.5.6 tree>.
+option(XSTORE_FETCH_ZSTD "Fetch & build zstd from source instead of a system install" ON)
+if(NOT TARGET xstore_zstd)
+    if(XSTORE_FETCH_ZSTD)
+        FetchContent_Declare(
+                zstd
+                URL https://github.com/facebook/zstd/releases/download/v1.5.6/zstd-1.5.6.tar.gz
+                DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+                SOURCE_SUBDIR build/cmake
+        )
+        set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+        set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        set(ZSTD_BUILD_CONTRIB OFF CACHE BOOL "" FORCE)
+        set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+        set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
+        set(ZSTD_LEGACY_SUPPORT OFF CACHE BOOL "" FORCE)
+        FetchContent_MakeAvailable(zstd)
+        add_library(xstore_zstd INTERFACE)
+        target_link_libraries(xstore_zstd INTERFACE libzstd_static)
+        target_include_directories(xstore_zstd INTERFACE ${zstd_SOURCE_DIR}/lib)
+    else()
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(XSTORE_ZSTD REQUIRED IMPORTED_TARGET libzstd)
+        add_library(xstore_zstd INTERFACE)
+        target_link_libraries(xstore_zstd INTERFACE PkgConfig::XSTORE_ZSTD)
+    endif()
+endif()
+
 # Header-only client (XStore_Client.h) -- exposed as an INTERFACE target so
 # other CMake targets can just target_link_libraries(... XStoreClient).
 add_library(XStoreClient INTERFACE)
 target_include_directories(XStoreClient INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
-target_link_libraries(XStoreClient INTERFACE XStoreClientProto "zmq" Threads::Threads)
+target_link_libraries(XStoreClient INTERFACE XStoreClientProto "zmq" Threads::Threads xstore_zstd)
 if(TARGET absl::log_internal_check_op)
     target_link_libraries(XStoreClient INTERFACE absl::log_internal_check_op)
 endif()

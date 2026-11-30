@@ -46,6 +46,7 @@ add_executable(xstore_tests
         integration/XStoreLiveWidenChunkTest.cpp
         integration/XStoreFileRangeLockTest.cpp
         integration/XStoreSyscallFault.cpp
+        integration/XStoreWireFrameTest.cpp
 )
 target_link_libraries(xstore_tests PRIVATE GTest::gtest_main xstore_core ${CMAKE_DL_LIBS})
 
@@ -69,6 +70,7 @@ add_executable(xstore_network_tests
         integration/XStoreZmqBrokerTest.cpp
         integration/XStoreStreamFlowTest.cpp
         integration/XStoreParkedRepliesTest.cpp
+        integration/XStoreWireCompressionTest.cpp
 )
 # xstore_network brings the core (xstore_core) and curve-key handling
 # (xstore_curve) with it.
@@ -100,6 +102,8 @@ if(TARGET XStoreClient)
             integration/XStoreClientSplitTest.cpp
             integration/XStoreClientWindowTest.cpp
             integration/XStoreClientEncodeTest.cpp
+            integration/XStoreClientWireTest.cpp
+            integration/XStoreClientWireLiveTest.cpp
     )
     target_link_libraries(xstore_client_tests PRIVATE GTest::gtest_main XStoreClient)
 

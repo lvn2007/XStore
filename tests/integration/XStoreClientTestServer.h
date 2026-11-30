@@ -4,12 +4,14 @@
 
 #include <algorithm>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "XStore_Client.h"
+#include "XStore_WireFrame.h"
 
 namespace xstore_test_client {
 
@@ -51,12 +53,27 @@ class AnsweringServer {
                 }
                 if (request.size() != 3) break;
                 ++i;
+                const char *body = static_cast<const char *>(request[2].data());
+                size_t body_size = request[2].size();
+                std::unique_ptr<char[]> inflated;
+                xstore_wire::Header header;
+                const xstore_wire::Status framed =
+                    xstore_wire::ParseHeader(body, body_size, xstore_wire::CODEC_MASK_ZSTD, xstore_wire::MAX_RAW_BYTES, header);
+                if (framed != xstore_wire::Status::kOk && framed != xstore_wire::Status::kNotCompressed) break;
+                if (framed == xstore_wire::Status::kOk) {
+                    if (xstore_wire::CheckContentSize(body, body_size, header) != xstore_wire::Status::kOk) break;
+                    inflated = std::make_unique_for_overwrite<char[]>(header.raw_len);
+                    if (xstore_wire::Decompress(body, body_size, header, inflated.get()) != xstore_wire::Status::kOk) break;
+                    body = inflated.get();
+                    body_size = header.raw_len;
+                }
                 XStore_Proto::Request parsed;
-                if (!parsed.ParseFromArray(request[2].data(), static_cast<int>(request[2].size()))) break;
+                if (!parsed.ParseFromArray(body, static_cast<int>(body_size))) break;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     requests_.push_back(parsed);
-                    sizes_.push_back(request[2].size());
+                    sizes_.push_back(request[2].size());   // the bytes on the wire
+                    compressed_.push_back(framed == xstore_wire::Status::kOk);
                 }
                 pending.push_back({std::move(request[0]), answer(i - 1, parsed)});
                 if (pending.size() >= hold) flush();
@@ -74,6 +91,11 @@ class AnsweringServer {
         std::lock_guard<std::mutex> lock(mutex_);
         return sizes_;
     }
+    // One entry per request, true when it arrived as a compressed frame.
+    std::vector<bool> compressed() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return compressed_;
+    }
     // The most requests that were waiting for their answer at once.
     size_t max_pending() {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -88,6 +110,7 @@ class AnsweringServer {
     std::mutex mutex_;
     std::vector<XStore_Proto::Request> requests_;
     std::vector<size_t> sizes_;
+    std::vector<bool> compressed_;
     size_t max_pending_ = 0;
 };
 

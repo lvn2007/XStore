@@ -253,10 +253,10 @@ class ScriptedServer {
                     zmq::message_t id;
                     id.copy(request[0]);
                     (void)sock_.send(id, zmq::send_flags::sndmore);
-                    (void)sock_.send(zmq::buffer(step.delimiter), zmq::send_flags::sndmore);
+                    // No frames: the delimiter alone is the message (a park release, [0x02 + token], as the server sends it).
+                    (void)sock_.send(zmq::buffer(step.delimiter), step.frames.empty() ? zmq::send_flags::none : zmq::send_flags::sndmore);
                     for (size_t i = 0; i < step.frames.size(); ++i)
                         (void)sock_.send(zmq::buffer(step.frames[i]), i + 1 < step.frames.size() ? zmq::send_flags::sndmore : zmq::send_flags::none);
-                    if (step.frames.empty()) (void)sock_.send(zmq::message_t(), zmq::send_flags::none);
                 }
             }
         });
@@ -475,6 +475,38 @@ TEST(ClientStreamedMessagesTest, AReconnectedClientStreamsAgain) {
     EXPECT_EQ(client.RangeQuery(0, 900, "ANY")->queryresponse_size(), 900);
     client.Reconnect("127.0.0.1", server.port(), 10000, /*warmup_on_init=*/false);
     EXPECT_EQ(client.RangeQuery(0, 900, "ANY")->queryresponse_size(), 900);
+}
+
+// ---- wire compression of a reply of several messages ----
+
+std::string Framed(const std::string &raw) {
+    std::string frame(xstore_wire::FrameBound(raw.size()), '\0');
+    frame.resize(xstore_wire::Compress(raw.data(), raw.size(), 1, frame.data(), frame.size()));
+    return frame;
+}
+
+// The production shape of a big compressed reply: chunks as separate messages, compressed or raw chunk by chunk (busy server, incompressible
+// chunk), with a park release in between; each compressed message is decoded where it arrives.
+TEST(ClientStreamedMessagesTest, ACompressedReplyOfSeveralMessagesWithAParkInBetweenIsDecoded) {
+    const auto chunks = ChunksOf<XStore_Proto::RangeQuery_REP>(3, K_ROWS, true);
+    const std::string first = Framed(chunks[0]), last = Framed(chunks[2]);
+    ASSERT_FALSE(first.empty());
+    ASSERT_FALSE(last.empty());
+    XStore_Proto::Ping_REP ping;
+    ping.set_wirecodecs(xstore_wire::CODEC_MASK_ZSTD);
+    const std::string release = std::string(1, '\x02') + std::string(8, '\x07');   // [0x02 + token]: no frame after it
+    ScriptedServer server({{{"", {ping.SerializeAsString()}, 0}},
+                           {{MORE, {first}, 0}, {release, {}, 0}, {MORE, {chunks[1]}, 0}, {"", {last}, 0}}});
+    XStoreClient client("127.0.0.1", server.port(), 10000, /*warmup_on_init=*/false);
+    client.SetCompression(xstore_client::Compression::kOn);
+    const auto reply = client.RangeQuery(0, K_ROWS, "ANY");
+    XStore_Proto::RangeQuery_REP expected;
+    ASSERT_TRUE(expected.ParseFromString(Whole(chunks)));
+    EXPECT_TRUE(reply->SerializeAsString() == expected.SerializeAsString());
+    const xstore_client::WireStats stats = client.WireStatsSnapshot();
+    EXPECT_EQ(stats.replies_compressed, 2u);
+    EXPECT_EQ(stats.reply_raw_bytes, chunks[0].size() + chunks[2].size());
+    EXPECT_EQ(stats.reply_wire_bytes, first.size() + last.size());
 }
 
 }  // namespace

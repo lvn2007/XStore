@@ -1,6 +1,9 @@
 #include "include/Networking/ZMQ_Server.h"
 #include "include/Networking/ZMQ_Broker.h"
 #include "include/Networking/ZMQ_StreamFlow.h"
+#include "include/Networking/XStore_WireFrame.h"
+#include "include/Networking/ZMQ_WireConfig.h"
+#include "include/XStore/XStore_ScanLock.h"
 #include "include/XStore/XStore_ChunkPool.h"
 #include <google/protobuf/arena.h>
 #include <algorithm>
@@ -13,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -118,6 +122,11 @@ class ReplyWriter {
 
         void AllowStreaming(bool allow) { streaming = allow; }
 
+        // The compressed frames this client can receive (Request.acceptCodecs, already masked with what this server offers): a chunk of at least
+        // wire_compress_min_bytes then goes as a frame, unless the machine is busy or the chunk does not shrink.
+        void SetAcceptCodecs(uint32_t mask) { accept_codecs = mask; }
+        [[nodiscard]] uint32_t AcceptCodecs() const { return accept_codecs; }
+
         // The registry the broker cancels this reply through when its client is gone (ZMQ_GoneClients.h): the reply registers when it gets its window.
         void SetGoneClients(xstore::streamflow::GoneClients *registry) { gone = registry; }
 
@@ -130,7 +139,13 @@ class ReplyWriter {
         // with a status in its last frame if the client stalls or the server's queue is full. The chunks that follow a stopped reply are dropped.
         void SendChunk(std::string &&chunk, bool last) {
             if (stopped) return;
-            if (!streaming || chunk.size() < xstore::streamflow::Get().min_chunk_bytes) {
+            // The accounted path is chosen, and the window charged, on the RAW size, as without compression: a frame that compresses under
+            // min_chunk_bytes must not switch off flow control, parking, the stall stop and GoneClients for its reply. The charge overstates the
+            // bytes queued by the compression ratio, which is conservative: a reply parks and stops exactly as it would uncompressed.
+            const size_t raw_size = chunk.size();
+            const bool accounted = streaming && raw_size >= xstore::streamflow::Get().min_chunk_bytes;
+            MaybeCompress(chunk);
+            if (!accounted) {
                 Send(zmq::buffer(chunk), last);
                 xstore::ChunkPool::Instance().Put(std::move(chunk));   // copied into the message: the buffer is free again
                 return;
@@ -139,7 +154,7 @@ class ReplyWriter {
                 window = std::make_shared<xstore::streamflow::ReplyWindow>();
                 if (gone != nullptr) gone->Register(std::string_view(client_id.data<char>(), client_id.size()), window);
             }
-            const xstore::streamflow::Verdict verdict = window->Admit(chunk.size(), !parkable);
+            const xstore::streamflow::Verdict verdict = window->Admit(raw_size, !parkable);
             if (verdict != xstore::streamflow::Verdict::kSend) {
                 Stop("the client was not taking the reply");
                 return;
@@ -149,9 +164,8 @@ class ReplyWriter {
                 std::shared_ptr<xstore::streamflow::ReplyWindow> window;
                 size_t size;
             };
-            auto *holder = new Holder{std::move(chunk), window, 0};
-            holder->size = holder->data.size();
-            zmq::message_t message(holder->data.data(), holder->size, [](void *, void *hint) {
+            auto *holder = new Holder{std::move(chunk), window, raw_size};   // size: what Admit charged, released by Done
+            zmq::message_t message(holder->data.data(), holder->data.size(), [](void *, void *hint) {
                 auto *h = static_cast<Holder *>(hint);
                 h->window->Done(h->size);
                 xstore::ChunkPool::Instance().Put(std::move(h->data));   // written to the connection: the buffer goes back to the encoders
@@ -258,6 +272,38 @@ class ReplyWriter {
             }
         }
 
+        // Compresses a chunk into a frame, in place. The caller's next chunk is produced while this one is on the wire (the send below is
+        // asynchronous), so compression and transmission overlap without a thread of their own.
+        void MaybeCompress(std::string &chunk) {
+            // Streamed replies only (the spec's scope): a client that did not set streamOk reads the reply with a REQ socket as one multipart message
+            // that nothing inflates, whatever it put in acceptCodecs.
+            if (!streaming || (accept_codecs & xstore_wire::CODEC_MASK_ZSTD) == 0 || chunk.empty()) return;
+            const xstore::wire::Config config = xstore::wire::Get();
+            if (chunk.size() < config.min_bytes || chunk.size() > xstore_wire::MAX_RAW_BYTES || xstore::scanlock::BusyFraction() > config.max_busy) return;
+            const size_t bound = xstore_wire::FrameBound(chunk.size());
+            std::string frame;
+            bool incompressible = false;
+            try {
+                frame = xstore::ChunkPool::Instance().Take(bound);   // the frame's buffer returns to the pool once sent, like a raw chunk's
+                frame.resize_and_overwrite(bound, [&](char *out, size_t capacity) {
+                    return xstore_wire::Compress(chunk.data(), chunk.size(), config.level, out, capacity, &incompressible);
+                });
+            } catch (const std::bad_alloc &) {
+                return;   // no memory for the frame: this chunk goes raw
+            }
+            xstore::wire::Stats &stats = xstore::wire::GlobalStats();
+            if (frame.empty()) {
+                (incompressible ? stats.replies_sent_raw_incompressible : stats.reply_compress_errors).fetch_add(1, std::memory_order_relaxed);
+                xstore::ChunkPool::Instance().Put(std::move(frame));
+                return;
+            }
+            stats.replies_compressed.fetch_add(1, std::memory_order_relaxed);
+            stats.reply_raw_bytes.fetch_add(chunk.size(), std::memory_order_relaxed);
+            stats.reply_wire_bytes.fetch_add(frame.size(), std::memory_order_relaxed);
+            xstore::ChunkPool::Instance().Put(std::move(chunk));   // the raw buffer goes back to the encoders
+            chunk = std::move(frame);
+        }
+
         zmq::socket_t &socket;
         zmq::message_t &client_id;
         State state = State::NONE;
@@ -265,6 +311,7 @@ class ReplyWriter {
         bool stopped = false;
         bool parkable = false;
         bool parked = false;
+        uint32_t accept_codecs = 0;
         xstore::streamflow::GoneClients *gone = nullptr;
         std::function<std::string(const std::string &)> make_stop_frame;
         std::shared_ptr<xstore::streamflow::ReplyWindow> window;
@@ -278,6 +325,7 @@ struct ParkedReply {
     std::shared_ptr<xstore::streamflow::ReplyWindow> window;
     std::function<std::string(const std::string &)> make_stop_frame;
     std::function<bool(XStore &, ReplyWriter &, const std::function<bool()> &)> run;
+    uint32_t accept_codecs = 0;   // the writer that resumes the reply compresses its chunks like the first one did
 };
 
 // One stretch of a parkable reply, on the worker that got the request or resumed the reply. If the call parks, the reply is registered BEFORE the
@@ -309,6 +357,7 @@ void StartParkable(XStore &store, ReplyWriter &writer, zmq::message_t &client_id
     const auto reply = std::make_shared<ParkedReply>();
     reply->client_id.copy(client_id);
     reply->make_stop_frame = std::move(stop_frame);
+    reply->accept_codecs = writer.AcceptCodecs();
     reply->run = std::move(run);
     writer.MarkParkable();
     ServeParkable(store, writer, reply, registry);
@@ -507,6 +556,9 @@ void ZmqServer::WorkerLoop(const std::string &server_addr, int worker_index) {
     // parse side that RangeQuery/BatchQuery/UnaryQuery pay on the response
     // side) and the three response types with nested repeated fields.
     google::protobuf::Arena arena;
+    // The decoded body of a compressed request (xstore_wire frame), reused for every request of this worker. A request that arrives raw
+    // never touches it.
+    xstore_wire::ScratchBuffer wire_scratch;
 
     // Reused across iterations (this function IS the per-thread loop, so a
     // plain local -- no thread_local needed) instead of fresh message_t
@@ -575,6 +627,7 @@ void ZmqServer::WorkerLoop(const std::string &server_addr, int worker_index) {
             ReplyWriter writer(socket, reply->client_id);
             writer.Resume(reply->window);
             writer.SetStopFrame(reply->make_stop_frame);
+            writer.SetAcceptCodecs(reply->accept_codecs);
             xstore::streamflow::NoteResumed();
             try {
                 if (expired) writer.StopWith("the client was not taking the reply");
@@ -607,29 +660,66 @@ void ZmqServer::WorkerLoop(const std::string &server_addr, int worker_index) {
         // safe here because that request's response was already serialized
         // and sent by SendProto before the loop came back around.
         arena.Reset();
+        wire_scratch.ShrinkIfLarge();
 
         // When this request's bytes were picked up: the moment a client-given-up deadline (Request.timeoutMs) is
         // measured from, below and inside BatchInsertFromWire/RangeInsertFromWire -- captured once, before either
         // path's own parsing, so parsing a huge request doesn't eat into the client's patience unnoticed.
         const auto pickup = xstore::MemoryPool::Clock::now();
 
+        // A request is either an ordinary serialized Request or a compressed frame ([0x00][codec][raw_len][zstd]; a Request never starts with a
+        // 0x00 byte). A frame is decoded into this worker's scratch buffer; everything below reads body/body_size, whichever it was. The request's
+        // timeout (pickup) deliberately still counts from the moment its bytes were picked up: decoding is part of serving it.
+        const char *body = client_msg.data<char>();
+        size_t body_size = client_msg.size();
+        if (body_size > 0 && static_cast<uint8_t>(body[0]) == xstore_wire::FRAME_MARK) {
+            xstore_wire::Header header;
+            xstore_wire::Status status =
+                xstore_wire::ParseHeader(body, body_size, xstore::wire::Get().codecs, xstore_wire::MAX_RAW_BYTES, header);
+            // A raw_len the zstd frame header contradicts is refused before raw_len bytes (up to 1 GiB) are allocated for it.
+            if (status == xstore_wire::Status::kOk) status = xstore_wire::CheckContentSize(body, body_size, header);
+            char *decoded = nullptr;
+            if (status == xstore_wire::Status::kOk) {
+                // At least 1 byte: a frame may legitimately decode to an empty message, and a fresh buffer's Reserve(0) is nullptr. An
+                // allocation failure must not escape the worker (std::terminate): the frame is refused as too large.
+                try {
+                    decoded = wire_scratch.Reserve(std::max<size_t>(header.raw_len, 1));
+                } catch (const std::bad_alloc &) {
+                    status = xstore_wire::Status::kTooLarge;
+                }
+            }
+            if (status == xstore_wire::Status::kOk) status = xstore_wire::Decompress(body, body_size, header, decoded);
+            if (status != xstore_wire::Status::kOk) {
+                xstore::wire::GlobalStats().frames_rejected.fetch_add(1, std::memory_order_relaxed);
+                spdlog::warn("[NETWORKING] - Rejected a compressed request frame (status {}), replying empty", static_cast<int>(status));
+                writer.Finish();
+                continue;
+            }
+            auto &stats = xstore::wire::GlobalStats();
+            stats.requests_compressed.fetch_add(1, std::memory_order_relaxed);
+            stats.request_raw_bytes.fetch_add(header.raw_len, std::memory_order_relaxed);
+            stats.request_wire_bytes.fetch_add(body_size, std::memory_order_relaxed);
+            body = decoded;
+            body_size = header.raw_len;
+        }
+
         //  BatchInsert / RangeInsert are first offered to the wire path: the rows are read from the received bytes one at a time
         //  instead of being parsed into an object tree of the whole request (about 6 KB per 1.4 KB row, alive until the reply,
         //  and the parse itself is ~2x slower). It declines (nothing done) anything but a plain well-formed insert, and that
         //  request then takes the normal parse + dispatch below, which also gives the old behaviour for bad input.
         //  The first byte of a Request holding one is the tag of field 8 (BatchInsert) / 11 (RangeInsert), wire type 2.
-        if (client_msg.size() > 1) {
-            const uint8_t first_byte = *static_cast<const uint8_t *>(client_msg.data());
+        if (body_size > 1) {
+            const uint8_t first_byte = static_cast<uint8_t>(body[0]);
             if (first_byte == 0x42 || first_byte == 0x5A) {
                 bool replied = false;
                 try {
                     if (first_byte == 0x42) {
                         XStore_Proto::BatchInsert_REP rep;
-                        replied = my_store.BatchInsertFromWire(static_cast<const char *>(client_msg.data()), client_msg.size(), &rep, pickup);
+                        replied = my_store.BatchInsertFromWire(body, body_size, &rep, pickup);
                         if (replied) SendProto(writer, rep);
                     } else {
                         XStore_Proto::RangeInsert_REP rep;
-                        replied = my_store.RangeInsertFromWire(static_cast<const char *>(client_msg.data()), client_msg.size(), &rep, pickup);
+                        replied = my_store.RangeInsertFromWire(body, body_size, &rep, pickup);
                         if (replied) SendProto(writer, rep);
                     }
                     if (replied) writer.Finish();
@@ -651,12 +741,13 @@ void ZmqServer::WorkerLoop(const std::string &server_addr, int worker_index) {
         //  is the dispatch tag, so there's no separate lightweight parse
         //  followed by a second full parse of the same bytes.
         auto *client_request = google::protobuf::Arena::Create<XStore_Proto::Request>(&arena);
-        if (!client_request->ParseFromArray(client_msg.data(), client_msg.size())) {
+        if (!client_request->ParseFromArray(body, static_cast<int>(body_size))) {
             spdlog::warn("[NETWORKING] - Failed to parse request, dropping");
             writer.Finish();
             continue;
         }
         writer.AllowStreaming(client_request->streamok());
+        writer.SetAcceptCodecs(client_request->acceptcodecs() & xstore::wire::Get().codecs);
         const size_t chunk_bytes = client_request->streamok() ? StreamChunkBytes() : XStoreTunables::STREAMED_QUERY_CHUNK_SIZE_BYTES;
 
         // Safety net around the whole dispatch switch. Any handler below
@@ -684,6 +775,7 @@ void ZmqServer::WorkerLoop(const std::string &server_addr, int worker_index) {
                 // INFO
                 case XStore_Proto::Request::kInfo: {
                     XStore_Proto::SysInfo_REP rep = my_store.InfoQuery(server_addr, num_threads);
+                    rep.set_wirecodecs(xstore::wire::Get().codecs);
                     SendProto(writer, rep);
                     break;
                 }
@@ -691,6 +783,7 @@ void ZmqServer::WorkerLoop(const std::string &server_addr, int worker_index) {
                 // PING -- warmup/liveness probe, no XStore work, just the round trip
                 case XStore_Proto::Request::kPing: {
                     XStore_Proto::Ping_REP rep;
+                    rep.set_wirecodecs(xstore::wire::Get().codecs);
                     SendProto(writer, rep);
                     break;
                 }

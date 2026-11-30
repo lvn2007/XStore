@@ -909,6 +909,52 @@ Both sockets above — the RPC ROUTER socket (§7.1) and the SysStats PUB socket
 
 Full rationale, threat model, and the explicitly-deferred items (a universal CLI config file, mid-session forced disconnect on revocation, a real etcd-backed `KeyStore`) are in `docs/superpowers/specs/2026-09-09-zmq-curve-auth-design.md`.
 
+### 7.6 Wire compression (2026-11; spec `docs/superpowers/specs/2026-11-22-wire-compression-design.md`)
+
+Optional zstd compression of large messages between the server and the C++ client. **The client's default is off.** On the 100 Gb/s test link it made every measured call slower (table below); what it saves is bytes on the network.
+
+**Frame** (`include/Networking/XStore_WireFrame.h`, shared by server and client): `[0x00][codec u8][raw_len u32 little-endian][zstd frame]`. A serialized protobuf message never starts with `0x00`, so a framed message and a raw one cannot be confused. Codec 1 is zstd (2 and 3 are reserved for lz4 and DEFLATE). A message goes as a frame only if the frame is at most 90 % of its raw size, and never above 1 GiB raw. `client_src/Cpp/XStore_WireFrame.h` is a symlink to the shared header: a copy of `client_src/Cpp` taken out of the repository needs the file itself there, as it already needs `proto/`.
+
+**Negotiation.** The server advertises a codec bit mask (bit = codec id − 1) in `Ping_REP.wireCodecs` and `SysInfo_REP.wireCodecs`. A client asks for compressed replies with `Request.acceptCodecs` (field 52). An older client sends no mask and is never sent a frame; an older server advertises nothing and is sent raw requests. A client with compression on learns the mask by one ping per connection and keeps it until `Reconnect()`. If ZeroMQ reconnects by itself to an older server at the same endpoint, the mask is stale until then, and that server refuses the frames (it does not misread them).
+
+**What is compressed.**
+
+| Direction | Conditions |
+|---|---|
+| Request | Client compression on, the server advertises zstd, serialized size from 64 KiB (fixed) to 1 GiB. Covers requests sent on the ordinary path and the pipelined `BatchInsert`/`BatchDelete` pieces. The requests of `BatchQuery`, `RangeQuery`, `FindByValue` and `FindByPattern` are always sent raw. |
+| Reply | Only the streamed replies of those four calls (§8.1), chunk by chunk, on the worker thread: a chunk of at least `XSTORE_WIRE_COMPRESS_MIN_BYTES`, while the machine's busy fraction (`/proc/stat`, sampled at least 250 ms apart) is not above `XSTORE_WIRE_COMPRESS_MAX_BUSY`. Otherwise the chunk goes raw, as it also does if it does not shrink enough, zstd fails or there is no memory for the frame. |
+
+**Receiving a frame.** The server decodes a request frame into a per-worker buffer (a buffer over 64 MiB is released when the worker takes its next request). Before allocating it checks that the codec is enabled, that `raw_len` is at most 1 GiB and that it matches the content size the zstd frame declares, if it declares one; the decoded size must equal `raw_len` exactly. A frame that fails, or whose buffer cannot be allocated, is answered with an empty message, counted and logged as a warning. The request's timeout counts from pickup, so decoding is included. The client applies the same checks to reply frames and throws `std::runtime_error` on failure.
+
+**Flow control** (§8.1) charges a reply chunk at its raw size, so a compressed reply parks and stops as an uncompressed one would. The charge overstates the bytes actually queued by the compression ratio.
+
+**Settings.** The server reads its variables once; a value it cannot parse leaves the default, as does a level or busy fraction out of range.
+
+| Setting | Side | Default | Meaning |
+|---|---|---|---|
+| `XSTORE_COMPRESSION=on` | client environment | off | Default for every client in the process. |
+| `XStoreClient::SetCompression(mode, zstd_level = 1)` | client API | from the environment | Per client; the level applies to its requests. |
+| `XSTORE_WIRE_CODECS` | server environment | 1 (zstd) | Codec bit mask. `0` turns the feature off: nothing is advertised or compressed, and request frames are refused. |
+| `XSTORE_WIRE_ZSTD_LEVEL` | server environment | 1 | Level for replies (−131072 to 22). |
+| `XSTORE_WIRE_COMPRESS_MIN_BYTES` | server environment | 65536 | Smallest reply chunk to compress. |
+| `XSTORE_WIRE_COMPRESS_MAX_BUSY` | server environment | 0.7 | Busy fraction (0 to 1) above which replies go raw. |
+
+**Counters.** `XStoreClient::WireStatsSnapshot()` returns the frames a client sent and received, with raw and wire bytes. The server keeps its own counts (`xstore::wire::Stats`, including rejected frames) inside the process only: no RPC or periodic log reports them. A reply chunk is counted when it is compressed, before flow control admits it.
+
+**Limits.** The Python client neither compresses requests nor asks for compressed replies. A compressed message needs memory for both its raw bytes and its frame at the same time, on both sides. The server and the C++ client now need zstd to build, also when compression stays off (§12).
+
+**Measurements (2026-11-25;** `ClientWireLiveTest`, one client node against the server on Mystic over 100 Gb/s, `--threads 16`, level 1, 200,000 rows of 128 doubles = 284 MB raw, one ASYNC `BatchInsert` and one `RangeQuery`; times from the last batch of runs, ratios identical in every batch**):**
+
+| Data | Raw / wire | `BatchInsert` off → on | `RangeQuery` off → on |
+|---|---:|---:|---:|
+| random doubles | 1.22x | 0.95 → 2.77 s | 0.46 → 1.34 s |
+| random walk | 1.81x | 0.89 → 2.19 s | 0.42 → 1.26 s |
+| tick prices | 11.1–11.6x | 0.98 → 1.59 s | 0.49 → 0.77 s |
+
+Compressing the insert cost the client 2.9 (ticks) to 5.5 (random) core-seconds per raw GB, and the server spends 2.3 (ticks) to 4.3 (walk) core-seconds per GB compressing replies (random doubles not measured). The time goes up because the client compresses the whole request in one frame before sending it, and one worker thread compresses the reply, so compression does not overlap a link this fast. No slower link was measured.
+
+Tests: `XStoreWireFrameTest.cpp` (`xstore_tests`), `XStoreWireCompressionTest.cpp` (`xstore_network_tests`), `XStoreClientWireTest.cpp` and the opt-in `XStoreClientWireLiveTest.cpp` (`xstore_client_tests`).
+
 ---
 
 ## 8. Client Libraries
@@ -1129,6 +1175,7 @@ See the repository's `TODO.md` for the full, current list of tracked open work (
 - **Required external packages:** Abseil (`absl`, transitively via Protobuf), Google Protocol Buffers (≥3.18.1, `optimize_for = SPEED`, `--experimental_allow_proto3_optional`), ZeroMQ C++ bindings (cppzmq, ≥4.8.1 per README; headers vendored under `include/Networking/`), POSIX Threads.
 - **Vendored (bundled in-tree, not fetched):** spdlog (+ bundled fmt) under `third_party/spdlog/` — the large majority of the graphify-derived node/edge count for this repository is this vendored logging/formatting library, not XStore's own logic; ZeroMQ C++ header bindings (`zmq.hpp`, `zmq_addon.hpp`, `zhelpers.hpp`) live under `third_party/` (server copy) and are duplicated under `client_src/Cpp/third_party/` (client copy, kept self-contained within `client_src/Cpp/` so the client library has no dependency outside its own directory and can be copied out standalone).
 - **Fetched at configure time:** GoogleTest v1.17.0 via CMake `FetchContent` (only if `XSTORE_BUILD_TESTS`, default `ON`); RE2 `2025-11-05` via CMake `FetchContent` (`XSTORE_FETCH_RE2`, default `ON` — OFF uses a system RE2 via pkg-config instead), built against protobuf's already-fetched Abseil, needs CMake ≥ 3.22 (otherwise REGEX mode is disabled). **jemalloc 5.4.0** (`XSTORE_USE_JEMALLOC`, default `ON`): release tarball pinned by SHA256 (`200776fa…4f1d`), built once at configure time into `_deps/jemalloc-install` (same `FetchContent_Populate` + `execute_process` pattern as libsodium), linked **statically into the `XStore` server and `xstore_perf_tests` only** — never `xstore_core`, the client library, or the unit/network test binaries (`XStoreMemoryTest` relies on glibc `mallinfo2`). The archive is linked with `-Wl,--whole-archive`: XStore's own objects never reference `malloc` directly (allocation goes through `operator new` in `libstdc++.so`), so a plain static link silently leaves glibc as the allocator. The executable then defines and exports `malloc`/`free`, which the shared protobuf/zmq/libstdc++ resolve to. Compiled-in tuning: `src/XStore_Alloc/jemalloc_conf.cpp` sets `malloc_conf = "background_thread:true,thp:always"` when **`XSTORE_JEMALLOC_THP`** is ON (default), or `"background_thread:true"` when OFF; runtime `MALLOC_CONF` still overrides. THP needs the host's `/sys/kernel/mm/transparent_hugepage/enabled` to be `madvise` (jemalloc then requests huge pages itself) or `always`; with `never` the option has no effect. Automatically disabled when `-fsanitize` is in the compile/link flags. Check a build: `nm -D build/XStore | grep -w malloc` shows `T` (jemalloc) vs `U` (glibc); `MALLOC_CONF=stats_print:true ./build/XStore --help` prints jemalloc's stats.
+- **zstd 1.5.6** (`XSTORE_FETCH_ZSTD`, default `ON`): fetched at configure time and linked statically into `xstore_core` and the C++ client (§7.6). `OFF` uses the system `libzstd` through pkg-config; without network access pass `-DFETCHCONTENT_SOURCE_DIR_ZSTD=<extracted zstd-1.5.6 tree>`.
 - **Build targets:** `XStore` (server executable), optional `client_src/Cpp` subdirectory (`XSTORE_BUILD_CLIENT`, default `ON`), optional `tests` subdirectory (`XSTORE_BUILD_TESTS`, default `ON`).
 - **Large-file support** explicitly enabled (`_LARGEFILE_SOURCE`, `_LARGE_FILES`, `_FILE_OFFSET_BITS=64`) — expected given year-files can be large, fixed-width, and pre-`ftruncate`d to full-year capacity up front.
 - **CI** (`.gitlab-ci.ymll`, GitLab CI over LXC-restored runners): stages are Initialize (LXC snapshot restore) → OS Configuration (apt update/upgrade, install `build-essential cmake g++ protobuf-compiler libzmq3-dev libzstd-dev`) → Build (server, then client) → Test → Cleanup.

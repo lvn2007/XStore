@@ -20,12 +20,15 @@
 #include <cstdlib>
 #include <future>
 #include <map>
+#include <random>
 #include <thread>
 #include <unistd.h>
 #include <vector>
 
 #include "include/Networking/ZMQ_Server.h"
 #include "include/Networking/ZMQ_StreamFlow.h"
+#include "include/Networking/XStore_WireFrame.h"
+#include "include/Networking/ZMQ_WireConfig.h"
 #include "include/XStore/XStore_MemoryPool.h"
 #include "include/XStore/XStore_ScanLock.h"
 #include "XStoreTestSupport.h"
@@ -380,7 +383,8 @@ TEST_F(XStoreZmqNetworkTest, EnvelopeWithNoPayloadGetsAnEmptyReply) {
 TEST_F(XStoreZmqNetworkTest, UnparseableBytesGetAnEmptyReplyAndServerKeepsServing) {
     EXPECT_EQ(SendRawExpectReply("\xff\xff\xff\xff"), 0);
 
-    // Ping_REP serializes to zero bytes, so use a request with a non-empty reply to prove the worker survived.
+    // A reply that carries a status proves the worker survived and answered this very request (a Ping_REP holds only wireCodecs, which is
+    // 0, and so zero bytes, in a server with wire compression off).
     XStore_Proto::UnaryQuery_REQ query_req;
     query_req.set_rtype(XStore_Proto::UNARYQUERY);
     query_req.set_dbname("ZMQ_NOPE_AFTER_GARBAGE_DB");
@@ -1512,14 +1516,17 @@ protected:
 
     // ~40 MB of rows (more than the kernel's socket buffers take on loopback, so a slow reader makes the server queue).
     static constexpr int ROWS = 28000;
-    void CreateBigDb(const std::string &db) {
+    // hex_rows: each row's text is pseudo-random hex instead of 'x' repeated, so the reply compresses about 2x instead of over 100x (a reply that
+    // compresses to almost nothing never fills a window).
+    void CreateBigDb(const std::string &db, bool hex_rows = false) {
         XStore_Proto::CreateDB_REQ create_req;
         create_req.set_rtype(XStore_Proto::CREATEDB);
         create_req.set_dbname(db);
         create_req.set_timeresolution(XStore_Proto::SECOND);
         create_req.set_rowlength(1500);
         SendRequest<XStore_Proto::CreateDB_REP>(Wrap(create_req));
-        const std::string text(1400, 'x');
+        std::string text(1400, 'x');
+        std::mt19937_64 rng(42);
         for (int begin = 0; begin < ROWS; begin += 1000) {
             XStore_Proto::BatchInsert_REQ insert_req;
             insert_req.set_rtype(XStore_Proto::BATCHINSERT);
@@ -1528,6 +1535,9 @@ protected:
             for (int i = begin; i < begin + 1000; ++i) {
                 XStore_Proto::BatchInsert_DATA *entry = insert_req.add_batchinsert_data();
                 entry->set_timestamp(TWO_CHUNK_T0 + static_cast<unsigned long long>(i));
+                if (hex_rows) {
+                    for (char &c : text) c = "0123456789abcdef"[rng() & 15];
+                }
                 *entry->mutable_data() = MakeRow({FString(text)});
             }
             EXPECT_NE(SendRequest<XStore_Proto::BatchInsert_REP>(Wrap(insert_req)).insertstatus().find("Inserted"), std::string::npos);
@@ -1819,6 +1829,50 @@ protected:
         EXPECT_TRUE(WaitForResumesToCatchUp());
         EXPECT_TRUE(QueueDrains());
     }
+
+    // Like ReadRequestSlowly, but every frame that is a compressed frame is decoded; also counts the frames that were, and the non-empty frames that
+    // were not. `payload` is the decoded reply. (read.messages also counts the bare release message of every park.)
+    // After the first message it takes nothing more until the server has parked the reply (ParkCount above parks_before; `parked`, false after
+    // WaitForParks' ~10 s), then drains at full speed. A fixed-rate reader made this depend on how fast the server compresses: under TSAN zstd is
+    // ~4x slower, the reader kept up and nothing parked. The small fixed receive buffer keeps kernel autotuning from absorbing the reply.
+    SlowRead ReadRequestDecodingAfterAPark(XStore_Proto::Request request, uint64_t parks_before, bool &parked, size_t &framed, size_t &raw) {
+        request.set_streamok(true);
+        zmq::socket_t sock(*client_ctx, zmq::socket_type::dealer);
+        sock.set(zmq::sockopt::rcvtimeo, 60000);
+        sock.set(zmq::sockopt::linger, 0);
+        sock.set(zmq::sockopt::rcvhwm, 2);
+        sock.set(zmq::sockopt::rcvbuf, 64 * 1024);   // before connect: it applies to the TCP socket made then
+        sock.connect(server_addr);
+        const std::string body = request.SerializeAsString();
+        SlowRead read;
+        if (!sock.send(zmq::message_t(), zmq::send_flags::sndmore) || !sock.send(zmq::buffer(body), zmq::send_flags::none)) return read;
+        while (true) {
+            zmq::message_t delimiter;
+            if (!sock.recv(delimiter, zmq::recv_flags::none)) return read;
+            for (bool more = delimiter.more(); more;) {
+                zmq::message_t frame;
+                if (!sock.recv(frame, zmq::recv_flags::none)) return read;
+                more = frame.more();
+                if (frame.size() != 0 && *frame.data<uint8_t>() == xstore_wire::FRAME_MARK) {
+                    xstore_wire::Header header;
+                    if (xstore_wire::ParseHeader(frame.data(), frame.size(), xstore_wire::CODEC_MASK_ZSTD, xstore_wire::MAX_RAW_BYTES, header) != xstore_wire::Status::kOk) return read;
+                    std::string raw(header.raw_len, '\0');
+                    if (xstore_wire::Decompress(frame.data(), frame.size(), header, raw.data()) != xstore_wire::Status::kOk) return read;
+                    read.payload += raw;
+                    ++framed;
+                } else {
+                    read.payload.append(static_cast<const char *>(frame.data()), frame.size());
+                    if (frame.size() != 0) ++raw;
+                }
+            }
+            ++read.messages;
+            if (delimiter.size() == 0) {
+                read.complete = true;
+                return read;
+            }
+            if (read.messages == 1) parked = WaitForParks(parks_before);   // drains either way, so the reply ends and the queue empties
+        }
+    }
 };
 
 TEST_F(ParkOtherCallsTest, FindByValueParksAndDeliversTheSameBytes) {
@@ -1834,6 +1888,90 @@ TEST_F(ParkOtherCallsTest, FindByPatternParksAndDeliversTheSameBytes) {
 TEST_F(ParkOtherCallsTest, BatchQueryParksAndDeliversTheSameBytes) {
     CreateBigDb("ZMQ_PARK_BQ_DB");
     ExpectParksFreesTheWorkerAndDeliversTheSameBytes(BatchQueryRequest("ZMQ_PARK_BQ_DB"));
+}
+
+TEST_F(ParkOtherCallsTest, ACompressedReplyKeepsCompressingAcrossParkAndResume) {
+    CreateBigDb("ZMQ_PARK_WIRE_DB", true);
+    xstore::wire::Config wire;
+    wire.min_bytes = 1;
+    wire.max_busy = 2.0;
+    xstore::wire::SetForTests(wire);
+    struct WireReset {
+        ~WireReset() { xstore::wire::ResetForTests(); }   // also when an ASSERT returns early
+    } wire_reset;
+    XStore_Proto::Request request = RangeRequest("ZMQ_PARK_WIRE_DB", TWO_CHUNK_T0, TWO_CHUNK_T0 + ROWS - 1);
+
+    xstore::streamflow::Set(ParkConfig());
+    const SlowRead expected = ReadRequestSlowly(request, std::chrono::milliseconds(0));   // no acceptCodecs: raw frames
+    ASSERT_TRUE(expected.complete);
+    ASSERT_TRUE(QueueDrains());
+
+    request.set_acceptcodecs(xstore_wire::CODEC_MASK_ZSTD);
+    const uint64_t parks_before = xstore::streamflow::ParkCount();
+    const uint64_t compressed_before = xstore::wire::GlobalStats().replies_compressed.load();
+    const uint64_t resumes_before = xstore::streamflow::ResumeCount();
+    size_t framed = 0;
+    size_t raw = 0;
+    bool parked = false;
+    const SlowRead read = ReadRequestDecodingAfterAPark(request, parks_before, parked, framed, raw);
+    ASSERT_TRUE(parked) << "the reply never parked";
+    ASSERT_TRUE(read.complete);
+    EXPECT_TRUE(read.payload == expected.payload) << "the decoded reply is the raw reply";
+    EXPECT_GE(xstore::streamflow::ParkCount(), parks_before + 1);
+    EXPECT_EQ(framed, xstore::wire::GlobalStats().replies_compressed.load() - compressed_before);
+    EXPECT_LE(raw, 1u) << "every chunk but at most one is a frame (" << framed << " were), so the chunks sent after a resume were compressed too";
+    EXPECT_TRUE(WaitForResumesToCatchUp());
+    EXPECT_GT(xstore::streamflow::ResumeCount(), resumes_before) << "the parked reply resumed";
+    EXPECT_TRUE(QueueDrains());
+}
+
+// 'x' rows compress far more than 8x: every 512 KiB chunk becomes a frame under min_chunk_bytes (64 KiB). The reply must still take the accounted
+// path (decided on the raw size): it registers with GoneClients, so a client that goes away mid-reply cancels it. Decided on the frame size, the
+// frames took the unaccounted copy path, nothing registered, and the scan ran on for nobody. (Such a reply does not need to park: its frames leave the
+// process as fast as they are made, so the cancel is what shows the reply is accounted.)
+TEST_F(ParkOtherCallsTest, AHighlyCompressibleReplyIsStillAccountedSoAGoneClientCancelsIt) {
+    CreateBigDb("ZMQ_WIRE_GONE_DB");
+    xstore::wire::Config wire;   // the default 64 KiB threshold: the raw chunks (512 KiB) qualify
+    wire.max_busy = 2.0;
+    xstore::wire::SetForTests(wire);
+    struct WireReset {
+        ~WireReset() { xstore::wire::ResetForTests(); }
+    } wire_reset;
+    xstore::streamflow::Set(ParkConfig());
+    const xstore::wire::Stats &stats = xstore::wire::GlobalStats();
+    const uint64_t compressed_before = stats.replies_compressed.load();
+    const uint64_t raw_before = stats.reply_raw_bytes.load();
+    const uint64_t wire_before = stats.reply_wire_bytes.load();
+    const uint64_t cancels_before = xstore::streamflow::CancelCount();
+    {
+        XStore_Proto::Request request = RangeRequest("ZMQ_WIRE_GONE_DB", TWO_CHUNK_T0, TWO_CHUNK_T0 + ROWS - 1);
+        request.set_streamok(true);
+        request.set_acceptcodecs(xstore_wire::CODEC_MASK_ZSTD);
+        zmq::socket_t sock(*client_ctx, zmq::socket_type::dealer);
+        sock.set(zmq::sockopt::rcvtimeo, 60000);
+        sock.set(zmq::sockopt::linger, 0);
+        sock.set(zmq::sockopt::rcvhwm, 2);
+        sock.connect(server_addr);
+        const std::string payload = request.SerializeAsString();
+        ASSERT_TRUE(sock.send(zmq::message_t(), zmq::send_flags::sndmore).has_value());
+        ASSERT_TRUE(sock.send(zmq::buffer(payload), zmq::send_flags::none).has_value());
+        zmq::message_t delimiter;   // the first message of the reply (so it has started and registered), then the client goes
+        ASSERT_TRUE(sock.recv(delimiter, zmq::recv_flags::none).has_value());
+        ASSERT_TRUE(delimiter.more());
+        zmq::message_t frame;
+        ASSERT_TRUE(sock.recv(frame, zmq::recv_flags::none).has_value());
+        ASSERT_NE(frame.size(), 0u);
+        EXPECT_EQ(*frame.data<uint8_t>(), xstore_wire::FRAME_MARK) << "the first chunk is a frame";
+    }   // the socket closes here: the client is gone
+
+    for (int i = 0; i < 1000 && xstore::streamflow::CancelCount() == cancels_before; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    EXPECT_GT(xstore::streamflow::CancelCount(), cancels_before) << "the reply was never cancelled: its compressed chunks were not accounted";
+    const uint64_t frames = stats.replies_compressed.load() - compressed_before;
+    ASSERT_GT(frames, 0u);
+    EXPECT_GT(stats.reply_raw_bytes.load() - raw_before, 8 * (stats.reply_wire_bytes.load() - wire_before)) << "the rows compress over 8x";
+    EXPECT_LT((stats.reply_wire_bytes.load() - wire_before) / frames, ParkConfig().min_chunk_bytes) << "the frames are under min_chunk_bytes: the case of this test";
+    EXPECT_TRUE(WaitForResumesToCatchUp());
+    EXPECT_TRUE(QueueDrains());
 }
 
 // One memory budget: a reply parks when the POOL is full, not only when its own window is. The window here is far bigger than the reply, so

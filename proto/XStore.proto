@@ -484,6 +484,9 @@ message Request {
   // The client can receive a reply of several chunks as separate messages (see ZMQ_Server.cpp ReplyWriter). Unset (every older client): the reply is
   // one multipart message, as always.
   bool streamOk = 51;
+  // Bit mask of the compressed reply frames this client can receive (bit = codec id - 1; 1 = zstd), see include/Networking/XStore_WireFrame.h and
+  // docs/superpowers/specs/2026-11-22-wire-compression-design.md. Unset (every older client): the reply is never compressed.
+  uint32 acceptCodecs = 52;
 }
 
 // ======== RESPONSE section ========
@@ -528,11 +531,15 @@ message SysInfo_REP {
   string serverAddr = 1;
   int32 threadCount = 2;
   repeated DbStats dbInfo = 3;
+  // Bit mask of the wire codecs this server accepts in requests and may send in replies (bit = codec id - 1). 0 or unset: none.
+  uint32 wireCodecs = 4;
 }
 
 // --- PING: empty ack, no server-side work beyond the round trip. Used to
 // force the ZMTP handshake (warmup) without InfoQuery's directory scan.
 message Ping_REP {
+  // Same meaning as SysInfo_REP.wireCodecs: a client learns what the server accepts from its warmup ping.
+  uint32 wireCodecs = 1;
 }
 
 // --- SYS STATS: host-level resource snapshot, broadcast over a dedicated
