@@ -310,6 +310,17 @@ TEST(ClientStreamedReplyTest, TheStatusAndTheRowCountComeThrough) {
     EXPECT_EQ(rep->querystatus(), K_STATUS);
 }
 
+// A server that predates Freeze answers the unknown request with one empty frame: that must not read as a Freeze that changed nothing.
+TEST(ClientFreezeTest, AnEmptyReplyFromAServerWithoutFreezeIsAnError) {
+    for (const bool thaw : {false, true}) {
+        OneShotServer server({std::string()});
+        XStoreClient client("127.0.0.1", server.port(), 10000, /*warmup_on_init=*/false);
+        const XStore_Proto::Freeze_REP rep = thaw ? client.Thaw("ANY") : client.Freeze("ANY");
+        EXPECT_TRUE(rep.status().starts_with("[ERROR]")) << rep.status();
+        EXPECT_EQ(rep.blockschanged(), 0u);
+    }
+}
+
 TEST(ClientStreamedReplyTest, ASingleFrameReplyIsParsedInParallelToo) {
     const std::vector<std::string> frames = MakeFrames(1, K_ROWS * 4, true);   // ~20 MB in one frame
     OneShotServer server(frames);

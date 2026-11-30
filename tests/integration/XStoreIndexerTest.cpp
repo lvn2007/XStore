@@ -3951,7 +3951,7 @@ TEST_F(RowsOnlyRecordTest, TheWritersInlineFoldEqualsFoldStoredRowsOverTheSameRo
         ASSERT_GE(fd, 0);
         ZoneMapFile::Pin z = XStore::PinZoneMap(DbPath(db), kYear, kRowLength, width);
         CatIdxFile::Pin c = XStore::PinCatIdx(DbPath(db), kYear, kRowLength, width);
-        const bool folded = XStore::FoldStoredRows(fd, *DynamicLayout(kRowLength), width, c->TrackedColumnCount(), {{0, 1001}, {2050, 1}}, *z, *c);
+        const bool folded = XStore::FoldStoredRows(fd, YearPath(db, ".XSTORE"), *DynamicLayout(kRowLength), width, c->TrackedColumnCount(), {{0, 1001}, {2050, 1}}, *z, *c);
         close(fd);
         ASSERT_TRUE(folded);
     }

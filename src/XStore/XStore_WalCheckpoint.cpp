@@ -89,10 +89,15 @@ void Checkpointer::Poison(const char *what, const std::string &path, int err) {
     poisoned_.store(true, std::memory_order_release);
     if (!poison_logged_.exchange(true, std::memory_order_relaxed)) {
         spdlog::critical("[WAL CKPT] - CHECKPOINTER POISONED: {} failed for {} (errno {}: {}). Checkpoints will not advance again "
-                         "in this process (a retried sync could report success for pages the kernel dropped); writers will fail as "
-                         "overloaded once the ring fills. Restart to replay from the last good checkpoint.",
+                         "in this process (a retried sync could report success for pages the kernel dropped); inserts fail with a plain "
+                         "write failure once their ring fills (large direct writes at once). Restart to replay from the last good checkpoint.",
                          what, path, err, std::strerror(err));
     }
+}
+
+void Checkpointer::SetBeforeSnapshotHookForTests(std::function<void()> hook) {
+    std::lock_guard<std::mutex> cycle(cycle_mutex_);
+    before_snapshot_hook_ = std::move(hook);
 }
 
 void Checkpointer::SetPausedForTests(bool paused) {
@@ -350,11 +355,16 @@ bool Checkpointer::RunCycleLocked() {
     }
     if (poisoned_.load(std::memory_order_acquire)) return false;   // sticky: never advance again
     const std::vector<std::shared_ptr<Ring>> rings = AllRings();
+    if (before_snapshot_hook_) before_snapshot_hook_();   // tests only
 
     // (1) Snapshot FIRST. Every apply with lsn < snapshot has finished and Note'd
     // its file before the Take below, so its bytes are in the set synced here.
     std::vector<uint64_t> snapshot(rings.size());
     for (size_t i = 0; i < rings.size(); ++i) snapshot[i] = rings[i]->AppliedLsn();
+    // Again, AFTER the snapshot: a frozen-file fail-stop poisons before its writer's record is refused, and nothing is synced for a refused
+    // record, so only this keeps the checkpoint from passing it. The acquire in AppliedLsn() pairs with PublishApplied()'s release, which
+    // follows the poison: a snapshot that covers a refused record sees the flag here.
+    if (poisoned_.load(std::memory_order_acquire)) return false;
 
     // (2) Merge newly dirty files into whatever a failed cycle left behind.
     for (const auto &entry : Dirty().Take().ranges) carried_.insert(entry.first);

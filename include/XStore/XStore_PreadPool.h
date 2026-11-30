@@ -40,6 +40,11 @@ void Init(size_t reserved_threads);
 // from multiple threads for different `i` values (pread() itself is: it
 // takes its offset as a parameter rather than touching shared file-position
 // state).
+// An exception thrown by fn(i) is caught on the worker (it would otherwise
+// std::terminate the process); the other indices still run, and the first
+// exception is rethrown here on the calling thread once every call has
+// finished. A queue that cannot allocate even one ticket throws
+// std::bad_alloc (nothing ran); one that pushed some ran every index on them.
 void ParallelFor(size_t count, const std::function<void(size_t)> &fn);
 
 }  // namespace XStorePreadPool

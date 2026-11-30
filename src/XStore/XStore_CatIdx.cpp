@@ -3,6 +3,8 @@
 #include "include/XStore/XStore_Indexer.h"
 #include "include/XStore/XStore_RowScan.h"
 #include "include/XStore/XStore_PendingMap.h"
+#include "include/XStore/XStore_FrozenFile.h"
+#include "include/DataStructs/FileRangeLock.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -739,7 +741,8 @@ std::chrono::steady_clock::time_point XStore::EarliestBitmapRetry() const {
 
 bool XStore::BuildOneYearBitmapSection(const std::string &db_base_path, unsigned short year, uint16_t row_length,
                                    uint32_t tracked_column_count) {
-    std::string data_path = fmt::format("{}/{}.XSTORE", db_base_path, year);
+    // The range-lock and freeze-map key (plan amendment F6): the exact CachedYearFilePath string.
+    const std::string &data_path = CachedYearFilePath(db_base_path, year);
     if (!std::filesystem::exists(data_path)) return true;
     const std::shared_ptr<const xstore::layout::RowLayout> layout = LayoutOfDbDir(db_base_path);
     if (layout == nullptr || layout->RowLength() != row_length) {
@@ -758,9 +761,14 @@ bool XStore::BuildOneYearBitmapSection(const std::string &db_base_path, unsigned
     const uint64_t write_count_before_scan = catidx->WriteCount();
 
     struct stat st{};
-    int fd = open(data_path.c_str(), O_RDONLY);
-    if (fd < 0) return true;
-    fstat(fd, &st);
+    struct Fd {
+        int fd;
+        ~Fd() {
+            if (fd >= 0) close(fd);
+        }
+    } data{open(data_path.c_str(), O_RDONLY | O_CLOEXEC)};
+    const int fd = data.fd;
+    if (fd < 0 || fstat(fd, &st) != 0) return true;
     uint64_t total_rows = row_length > 0 ? static_cast<uint64_t>(st.st_size) / row_length : 0;
     bitmap_year_scans_started().fetch_add(1, std::memory_order_relaxed);
 
@@ -793,52 +801,74 @@ bool XStore::BuildOneYearBitmapSection(const std::string &db_base_path, unsigned
         return true;
     };
 
-    std::vector<char> row_buf(row_length);
-    for (uint64_t r = 0; r < total_rows; ++r) {
+    // Read a slice of at most 1 MiB of rows at a time under its READ range lock (a freeze or thaw rewrites a block under its WRITE lock), through
+    // the frozen-aware scan: holes are skipped, frozen blocks decoded once per slice (plan amendment D6).
+    const uint64_t slice_rows = std::max<uint64_t>(1, (uint64_t{1} << 20) / row_length);
+    std::vector<char> scan_buffer;
+    bool refused = false;   // a lease step the pool would not give: the year is abandoned after the slice
+    for (uint64_t slice_begin = 0; slice_begin < total_rows; slice_begin += slice_rows) {
         // Graceful shutdown must not wait out a multi-minute scan: abandon
         // the year (nothing was appended, so it is simply retried next start).
         // bg_cancel_: also a RemoveDB / RemoveDBFiles of this year waiting for the background thread to let go.
         // live_widen_pending_: a live widen was recorded; it runs on this thread, so bitmap build steps aside.
-        if ((r & 0xFFFFu) == 0) {
-            if (bitmap_build_stop_flag_.load(std::memory_order_relaxed) ||
-                bg_cancel_.load(std::memory_order_relaxed)) {
-                close(fd);
-                return true;
-            }
-            if (live_widen_pending_.load(std::memory_order_relaxed)) {
-                close(fd);
-                spdlog::info("[CATIDX] - Bitmap build of {}/{} stopped: a live widen is pending; resumes after it",
-                             db_base_path, year);
-                return true;
-            }
+        if (bitmap_build_stop_flag_.load(std::memory_order_relaxed) ||
+            bg_cancel_.load(std::memory_order_relaxed)) {
+            return true;
         }
-        [[maybe_unused]] ssize_t row_read = pread(fd, row_buf.data(), row_length, static_cast<off_t>(r) * row_length);
-        for (uint32_t c = 0; c < tracked_column_count; ++c) {
-            if (abandoned_columns.count(c) > 0) continue;
-            // An unset (null) column is skipped, like the bloom (live inserts and rebuilds): it is not a value, and it
-            // does not count towards CATIDX_MAX_BITMAP_DISTINCT_VALUES. The key is the bloom's (AppendCatIdxKey).
-            xstore::layout::Cell cell;
-            if (!layout->Load(row_buf.data(), c, &cell)) continue;
-            std::string enc;
-            xstore::layout::RowLayout::AppendCatIdxKey(enc, cell);
-            if (!reserve_row(c)) {
-                close(fd);
-                // The step the pool refused: what the accumulators would hold with it. The pass logs and schedules the retry.
-                last_bitmap_need_bytes_ = (leases.size() + 1) * XStoreTunables::CATIDX_BITMAP_BUILD_LEASE_STEP_BYTES;
-                return false;
+        if (live_widen_pending_.load(std::memory_order_relaxed)) {
+            spdlog::info("[CATIDX] - Bitmap build of {}/{} stopped: a live widen is pending; resumes after it",
+                         db_base_path, year);
+            return true;
+        }
+        const uint64_t slice_end = std::min(total_rows, slice_begin + slice_rows);
+        bool complete = false;
+        {
+            FileRangeLockGuard slice_lock(data_path, slice_begin * row_length, (slice_end - slice_begin) * row_length, FileRangeLock::LockType::READ);
+            complete = xstore::frozen::ForEachDataRowFrozen(data_path, fd, slice_end, row_length, [&](uint64_t r, const char *row) {
+                if (refused || row[0] == 0) return;
+                for (uint32_t c = 0; c < tracked_column_count; ++c) {
+                    if (abandoned_columns.count(c) > 0) continue;
+                    // An unset (null) column is skipped, like the bloom (live inserts and rebuilds): it is not a value, and it
+                    // does not count towards CATIDX_MAX_BITMAP_DISTINCT_VALUES. The key is the bloom's (AppendCatIdxKey).
+                    xstore::layout::Cell cell;
+                    if (!layout->Load(row, c, &cell)) continue;
+                    std::string enc;
+                    xstore::layout::RowLayout::AppendCatIdxKey(enc, cell);
+                    if (!reserve_row(c)) {
+                        refused = true;
+                        return;
+                    }
+                    auto &bucket = accumulators[c][enc];
+                    bucket.push_back(r);
+                    if (accumulators[c].size() > XStoreTunables::CATIDX_MAX_BITMAP_DISTINCT_VALUES) {
+                        accumulators[c].clear(); // free immediately, don't keep building a disqualified column
+                        abandoned_columns.insert(c);
+                        // Steps already taken stay held to the end (conservative); no further step is taken for the dropped rows.
+                        accumulated_bytes -= column_bytes[c];
+                        column_bytes[c] = 0;
+                    }
+                }
+            }, slice_begin, &scan_buffer);
+        }
+        if (refused) {
+            // The step the pool refused: what the accumulators would hold with it. The pass logs and schedules the retry.
+            last_bitmap_need_bytes_ = (leases.size() + 1) * XStoreTunables::CATIDX_BITMAP_BUILD_LEASE_STEP_BYTES;
+            return false;
+        }
+        if (!complete) {
+            // A section that misses rows would make FindByValue drop matches: nothing is appended, the next start retries.
+            // Once per year file and process: the build is retried every pass.
+            static std::mutex logged_mutex;
+            static std::unordered_set<std::string> logged;
+            const std::lock_guard<std::mutex> logged_lock(logged_mutex);
+            if (logged.insert(data_path).second) {
+                spdlog::error("[CATIDX] - Bitmap build of {}/{} stopped: rows [{}, {}) could not be read (see earlier [FREEZE] lines for a frozen "
+                              "block); retried later, logged once",
+                              db_base_path, year, slice_begin, slice_end);
             }
-            auto &bucket = accumulators[c][enc];
-            bucket.push_back(r);
-            if (accumulators[c].size() > XStoreTunables::CATIDX_MAX_BITMAP_DISTINCT_VALUES) {
-                accumulators[c].clear(); // free immediately, don't keep building a disqualified column
-                abandoned_columns.insert(c);
-                // Steps already taken stay held to the end (conservative); no further step is taken for the dropped rows.
-                accumulated_bytes -= column_bytes[c];
-                column_bytes[c] = 0;
-            }
+            return true;
         }
     }
-    close(fd);
 
     std::unordered_map<uint32_t, std::map<std::string, std::vector<uint64_t>>> surviving;
     for (auto &[col, value_map] : accumulators) {
@@ -894,8 +924,8 @@ bool XStore::BuildColdBitmapSectionsForAllDbs(const std::string &data_store_dir,
             // Bound shutdown latency: stop starting new year-scans once a
             // shutdown has been signaled, rather than blocking the
             // atexit-registered thread join until the whole remaining
-            // corpus finishes. BuildOneYearBitmapSection's row loop also checks
-            // the flag (every 64K rows) and abandons the year in progress.
+            // corpus finishes. BuildOneYearBitmapSection also checks the flag
+            // (before every 1 MiB slice, taken under a READ lock) and abandons the year in progress.
             if (bitmap_build_stop_flag_.load(std::memory_order_relaxed)) return false;
             std::string filename = f.path().filename().string();
             if (filename.size() < 7 || filename.substr(filename.size() - 7) != ".XSTORE") continue;

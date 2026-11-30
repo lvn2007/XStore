@@ -1,0 +1,196 @@
+// A frozen database and a raw database must answer every read identically.
+#include <gtest/gtest.h>
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <filesystem>
+#include <fstream>
+
+#include "include/DataStructs/FileRangeLock.h"
+#include "include/XStore/XStore_FrozenBlock.h"
+#include "XStoreFrozenTestSupport.h"
+
+using namespace xstore_frozen_test;
+
+namespace {
+
+class XStoreFrozenReadTest : public XStoreFrozenFixture {};
+
+TEST_F(XStoreFrozenReadTest, EveryReadAnswersTheSameFrozenAndRaw) {
+    const uint64_t disk_before = DiskBytes("FROZENDB");
+    FreezeFrozenDb();
+    EXPECT_LT(DiskBytes("FROZENDB") * 2, disk_before) << "the rows are repetitive: the frozen database takes at most half the disk";
+    ExpectAllProbesEqual();
+}
+
+TEST_F(XStoreFrozenReadTest, ADatabaseThatWasFrozenAndThawedAnswersAsBefore) {
+    FreezeFrozenDb();
+    const XStore_Proto::Freeze_REP thawed = store->FreezeDatabase("FROZENDB", 0, /*thaw=*/true, 0);
+    EXPECT_GT(thawed.blockschanged(), 0u) << thawed.status();
+    EXPECT_FALSE(xstore::frozen::FreezeRegistry::Any());
+    ExpectAllProbesEqual();
+}
+
+TEST_F(XStoreFrozenReadTest, TheCommandHonoursMaxBlocksTheYearAndAMissingDb) {
+    XStore_Proto::Freeze_REP rep = store->FreezeDatabase("FROZENDB", 0, false, 3);
+    EXPECT_EQ(rep.blockschanged(), 3u) << rep.status();
+    EXPECT_GT(rep.diskbytesbefore(), rep.diskbytesafter());
+    rep = store->FreezeDatabase("frozendb", YEAR + 1, false, 0);   // no such year file: nothing visited
+    EXPECT_EQ(rep.blockschanged(), 0u);
+    EXPECT_EQ(rep.diskbytesbefore(), 0u);
+    rep = store->FreezeDatabase("NOSUCHDB", 0, false, 0);
+    EXPECT_NE(rep.status().find("[WARNING]"), std::string::npos) << rep.status();
+    ExpectAllProbesEqual();   // a partly frozen year answers the same too
+}
+
+// A reader that does not know about frozen blocks must fail visibly, not return plausible rows: the first slot of a frozen block's range is not a live row
+// for the database's real layout (plan amendment E1: checked with LiveAndSane on the bytes in the file).
+TEST_F(XStoreFrozenReadTest, ARawReadOfAFrozenBlockSeesTheMagicNotARow) {
+    FreezeFrozenDb();
+    const std::string path = YearFile("FROZENDB");
+    const auto map = xstore::frozen::FreezeRegistry::Instance().Find(path);
+    ASSERT_NE(map, nullptr);
+    const uint64_t block = map->NextFrozenAtOrAfter(0);
+    ASSERT_LT(block, map->block_count());
+    std::ifstream in(path, std::ios::binary);
+    in.seekg(static_cast<std::streamoff>(map->geometry().ByteOffset(block)));
+    std::string slot(ROW_LENGTH, '\0');
+    in.read(slot.data(), ROW_LENGTH);
+    ASSERT_TRUE(in.good());
+    EXPECT_EQ(static_cast<uint8_t>(slot[0]), xstore::frozen::BLOCK_MAGIC);
+    const auto layout = DynamicLayout(ROW_LENGTH);
+    ASSERT_NE(layout, nullptr);
+    EXPECT_FALSE(layout->LiveAndSane(slot.data())) << "a raw reader would take the image for a row";
+}
+
+// Plan amendment D2: the live widen finds data with SEEK_DATA; a frozen block's punched tail is a hole, but its rows are there (in the image).
+TEST_F(XStoreFrozenReadTest, ALiveWidenOverFrozenBlocksFoldsEveryRow) {
+    FreezeFrozenDb();
+    uint64_t folded[2] = {0, 0};
+    int i = 0;
+    for (const char *db : {"RAWDB", "FROZENDB"}) {
+        const std::string base = BasePath(db);
+        const uint32_t width = XStore::GetOrOpenZoneMap(base, YEAR, ROW_LENGTH).TrackedColumnCount() + 16;
+        XStore::LiveWidenStats stats;
+        EXPECT_EQ(store->LiveWidenOneYear(base, YEAR, ROW_LENGTH, width, true, true, nullptr, &stats), XStore::LiveWidenResult::kDone) << db;
+        folded[i++] = stats.rows_folded;
+    }
+    EXPECT_GT(folded[0], ROW_COUNT / 2);
+    EXPECT_EQ(folded[1], folded[0]) << "rows of frozen blocks were marked folded without being folded";
+    ExpectAllProbesEqual();   // the aggregates and FindByValue answer from the widened indexes
+}
+
+// Plan amendment D6: the catalog index's bitmap build reads the year through the frozen-aware scan.
+TEST_F(XStoreFrozenReadTest, ABitmapBuildOverAFrozenYearEqualsTheBuildOfTheRawYear) {
+    FreezeFrozenDb();
+    for (const char *db : {"RAWDB", "FROZENDB"}) {
+        const std::string base = BasePath(db);
+        const uint32_t tracked = XStore::GetOrOpenCatIdx(base, YEAR, ROW_LENGTH).TrackedColumnCount();
+        EXPECT_TRUE(store->BuildOneYearBitmapSection(base, YEAR, ROW_LENGTH, tracked)) << db;
+        EXPECT_TRUE(XStore::GetOrOpenCatIdx(base, YEAR, ROW_LENGTH).HasBitmapSection()) << db;
+    }
+    ExpectAllProbesEqual();   // FindByValue answers from the bitmap candidates
+}
+
+// The indexer's and the WAL's read-back (FoldStoredRows) of frozen rows: folding the same rows again into both databases' indexes keeps them equal.
+TEST_F(XStoreFrozenReadTest, FoldStoredRowsReadsFrozenRows) {
+    FreezeFrozenDb();
+    const auto layout = DynamicLayout(ROW_LENGTH);
+    ASSERT_NE(layout, nullptr);
+    const uint64_t first_row = T0 - static_cast<unsigned long long>(TimeStruct(static_cast<std::time_t>(T0), XStore_Proto::SECOND).first_epoch);
+    for (const char *db : {"RAWDB", "FROZENDB"}) {
+        const std::string base = BasePath(db);
+        const std::string path = YearFile(db);
+        const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        ASSERT_GE(fd, 0);
+        {
+            const ZoneMapFile::Pin zmap = XStore::PinZoneMap(base, YEAR, ROW_LENGTH);
+            const CatIdxFile::Pin catidx = XStore::PinCatIdx(base, YEAR, ROW_LENGTH);
+            FileRangeLockGuard lock(path, first_row * ROW_LENGTH, ROW_COUNT * ROW_LENGTH, FileRangeLock::LockType::READ);
+            EXPECT_TRUE(XStore::FoldStoredRows(fd, path, *layout, zmap->TrackedColumnCount(), catidx->TrackedColumnCount(), {{first_row, ROW_COUNT}},
+                                               *zmap, *catidx))
+                << db;
+        }
+        close(fd);
+    }
+    ExpectAllProbesEqual();
+}
+
+// The spec's typed layouts: declared columns (narrowed storage, an inline string) with null cells, frozen and raw, answer the same.
+class XStoreFrozenTypedReadTest : public XStoreFrozenFixture {
+protected:
+    bool Typed() const override { return true; }
+};
+
+TEST_F(XStoreFrozenTypedReadTest, EveryReadAnswersTheSameFrozenAndRawWithTypedRowsAndNulls) {
+    FreezeFrozenDb();
+    ExpectAllProbesEqual();
+}
+
+// Review I1: no memory to decode a frozen block (here: every ReadBlock fails as if its allocation threw) is a read error on every path, never an
+// exception (the background readers have no catch) and never absent rows.
+TEST_F(XStoreFrozenReadTest, NoMemoryToDecodeIsAReadErrorNeverAnExceptionOrAbsentRows) {
+    FreezeFrozenDb();
+    const std::string base = BasePath("FROZENDB"), path = YearFile("FROZENDB");
+    const uint64_t first_row = T0 - static_cast<unsigned long long>(TimeStruct(static_cast<std::time_t>(T0), XStore_Proto::SECOND).first_epoch);
+    xstore::frozen::SetReadAllocationThrowsForTests(true);
+
+    // The indexer's and the WAL writer's read-back.
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    {
+        const ZoneMapFile::Pin zmap = XStore::PinZoneMap(base, YEAR, ROW_LENGTH);
+        const CatIdxFile::Pin catidx = XStore::PinCatIdx(base, YEAR, ROW_LENGTH);
+        FileRangeLockGuard lock(path, first_row * ROW_LENGTH, ROW_COUNT * ROW_LENGTH, FileRangeLock::LockType::READ);
+        EXPECT_FALSE(XStore::FoldStoredRows(fd, path, *DynamicLayout(ROW_LENGTH), zmap->TrackedColumnCount(), catidx->TrackedColumnCount(),
+                                            {{first_row, ROW_COUNT}}, *zmap, *catidx));
+    }
+    close(fd);
+
+    // The bitmap build abandons the year: no section that misses rows.
+    const uint32_t tracked = XStore::GetOrOpenCatIdx(base, YEAR, ROW_LENGTH).TrackedColumnCount();
+    EXPECT_TRUE(store->BuildOneYearBitmapSection(base, YEAR, ROW_LENGTH, tracked));
+    EXPECT_FALSE(XStore::GetOrOpenCatIdx(base, YEAR, ROW_LENGTH).HasBitmapSection());
+
+    // UnaryQuery: an error, not an absent row.
+    XStore_Proto::UnaryQuery_REP unary;
+    store->UnaryQuery(T0 + 5, "FROZENDB", &unary);
+    EXPECT_NE(unary.querystatus().find("[ERROR]"), std::string::npos) << unary.querystatus();
+    EXPECT_EQ(unary.data().fielddata_size(), 0);
+
+    // BatchQuery: an error, which a later year's missing-file warning does not replace (review minor 5).
+    XStore_Proto::BatchQuery_REQ req;
+    req.set_dbname("FROZENDB");
+    for (uint64_t i = 0; i < 50; ++i) req.add_timestamp(T0 + i);
+    req.add_timestamp(T0 + 366ull * 86400);   // 2021: no year file
+    const XStore_Proto::BatchQuery_REP batch = BatchQuery(*store, &req);
+    EXPECT_NE(batch.querystatus().find("[ERROR]"), std::string::npos) << batch.querystatus();
+
+    xstore::frozen::SetReadAllocationThrowsForTests(false);
+    ExpectAllProbesEqual();   // nothing was damaged
+}
+
+// Review I2: a block the command could not freeze or thaw is an error, counted apart from the skipped ones, and the status says so.
+TEST_F(XStoreFrozenReadTest, TheCommandReportsFailedBlocksAsErrors) {
+    xstore::frozen::SetFaultHookForTests([](xstore::frozen::FaultPoint point) { return point == xstore::frozen::FaultPoint::kDataWrite; });
+    XStore_Proto::Freeze_REP rep = store->FreezeDatabase("FROZENDB", 0, false, 2);
+    EXPECT_EQ(rep.blockschanged(), 0u);
+    EXPECT_GT(rep.blocksfailed(), 0u);
+    EXPECT_NE(rep.status().find("[ERROR]"), std::string::npos) << rep.status();
+    EXPECT_GT(rep.diskbytesbefore(), 0u);
+    EXPECT_GT(rep.diskbytesafter(), 0u);
+    xstore::frozen::SetFaultHookForTests({});
+    ExpectAllProbesEqual();   // an undone freeze leaves the rows as they were
+
+    rep = store->FreezeDatabase("FROZENDB", 0, false, 4);
+    ASSERT_EQ(rep.blockschanged(), 4u) << rep.status();
+    EXPECT_EQ(rep.blocksfailed(), 0u);
+    xstore::frozen::SetFaultHookForTests([](xstore::frozen::FaultPoint point) { return point == xstore::frozen::FaultPoint::kDataWrite; });
+    rep = store->FreezeDatabase("FROZENDB", 0, /*thaw=*/true, 0);
+    EXPECT_EQ(rep.blockschanged(), 0u);
+    EXPECT_GT(rep.blocksfailed(), 0u);
+    EXPECT_NE(rep.status().find("[ERROR]"), std::string::npos) << rep.status();
+}
+
+}  // namespace

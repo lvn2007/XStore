@@ -54,6 +54,8 @@ protected:
         Ckpt().ClearPoisonForTests();
         (void)walring::Dirty().Take();
         std::filesystem::remove_all(root_);
+        // Left paused, no later test in the process gets a checkpoint, and one that fills a ring waits for ever.
+        Ckpt().SetPausedForTests(false);
     }
 
     std::string A() const { return (root_ / "d1" / "a.XSTORE").string(); }

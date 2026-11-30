@@ -22,6 +22,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <new>
+#include <stdexcept>
 
 // Counts the allocations of 24 KiB up to 256 KiB (a value vector of the test rows is 32 KiB per zone-map block; Percentile's histograms are
 // 256 KiB and 512 KiB) while armed. Replaces the global operator new of this test binary only to count.
@@ -362,6 +363,49 @@ TEST_F(OrderedScanStopTest, ANotParallelScanReportsThatItDidNotRun) {
     EXPECT_FALSE(static_cast<bool>(result));
     EXPECT_EQ(pieces, 0);
     EXPECT_EQ(result.rows_consumed, 0u);
+}
+
+// An exception in a producer (a pool thread) must not std::terminate the process nor leave the consumer waiting for its piece: the scan stops and
+// the exception reaches the caller once every thread is done.
+TEST_F(OrderedScanStopTest, AProducerThatThrowsEndsTheScanWithItsExceptionOnTheCallingThread) {
+    int consumed = 0;
+    EXPECT_THROW(xstore::scanlock::ScanRegionOrdered(
+                     "ordered-scan-throw-test", region.data(), 0, region.size(), kRowLength, 0,
+                     [](const char *, unsigned long long, unsigned long long row_offset, std::string &out) {
+                         if (row_offset == 2 * 4096) throw std::bad_alloc();
+                         out.assign(1, 'x');
+                     },
+                     [&](std::string &) { return ++consumed, true; }),
+                 std::bad_alloc);
+    EXPECT_LE(consumed, 2) << "nothing after the piece that threw is consumed";
+}
+
+TEST_F(OrderedScanStopTest, AConsumerThatThrowsStopsTheProducersAndRethrows) {
+    int consumed = 0;
+    EXPECT_THROW(xstore::scanlock::ScanRegionOrdered(
+                     "ordered-scan-throw-test", region.data(), 0, region.size(), kRowLength, 0,
+                     [](const char *, unsigned long long, unsigned long long, std::string &out) { out.assign(1, 'x'); },
+                     [&](std::string &) -> bool {
+                         if (++consumed == 2) throw std::runtime_error("consumer");
+                         return true;
+                     }),
+                 std::runtime_error);
+    EXPECT_EQ(consumed, 2);
+}
+
+TEST(PreadPoolTest, AThrowingCallReachesTheCallerAfterEveryOtherCallRan) {
+    std::atomic<int> ran{0};
+    EXPECT_THROW(XStorePreadPool::ParallelFor(100,
+                                              [&](size_t i) {
+                                                  if (i == 7) throw std::runtime_error("index 7");
+                                                  std::this_thread::sleep_for(std::chrono::microseconds(200));
+                                                  ran.fetch_add(1);
+                                              }),
+                 std::runtime_error);
+    EXPECT_EQ(ran.load(), 99) << "rethrown only after every other index finished";
+    ran = 0;
+    XStorePreadPool::ParallelFor(10, [&](size_t) { ran.fetch_add(1); });   // the pool is still usable
+    EXPECT_EQ(ran.load(), 10);
 }
 
 // Out of the box a scan is adaptive (parallel_threads 0) and may use half of the machine's hardware threads at most; the environment

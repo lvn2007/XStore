@@ -250,6 +250,29 @@ TEST_F(XStoreClientLiveTest, BatchInsertedDataWithHolesIsReadBackByRangeQuery) {
     DropDb(db_name, {"2028.XSTORE"});
 }
 
+// FREEZE / THAW -- the operator command of cold-block compression: the same rows come back while frozen and after the thaw.
+TEST_F(XStoreClientLiveTest, FreezeAndThawOnServerKeepEveryRow) {
+    const std::string db_name = UniqueDbName("FREEZE");
+    CreateDb(db_name);
+
+    const uint64_t start = 1592222400ULL;  // 2020
+    std::string db_name_arg = db_name;
+    std::vector<std::pair<uint64_t, XStore_Proto::RowData>> rows;
+    for (int i = 0; i < 5000; i++) rows.push_back({start + i, MakeRow({xstore_fdata::Int64(i % 50)})});
+    const std::string insert_status = client->BatchInsert(db_name_arg, rows, XStore_Proto::SYNC);
+    ASSERT_NE(insert_status.find("[INFO]"), std::string::npos) << insert_status;
+    const std::string before = client->RangeQuery(start, start + 4999, db_name_arg)->SerializeAsString();
+
+    const XStore_Proto::Freeze_REP frozen = client->Freeze(db_name);
+    EXPECT_GT(frozen.blockschanged(), 0u) << frozen.status();
+    EXPECT_TRUE(client->RangeQuery(start, start + 4999, db_name_arg)->SerializeAsString() == before);
+    const XStore_Proto::Freeze_REP thawed = client->Thaw(db_name, 2020);
+    EXPECT_GT(thawed.blockschanged(), 0u) << thawed.status();
+    EXPECT_TRUE(client->RangeQuery(start, start + 4999, db_name_arg)->SerializeAsString() == before);
+
+    DropDb(db_name, {"2020.XSTORE"});
+}
+
 // ---------------------------------------------------------------------
 // AGGREGATES -- Sum/Avg over a range with known values, computed independently
 // here and compared against what the live server reports.

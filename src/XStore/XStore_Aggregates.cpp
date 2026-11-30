@@ -1395,7 +1395,9 @@ XStore::RunState XStore::FindByValueRun(FindByValueJob &job, const std::function
 
             // The block loop over the rows [chunk_lo, chunk_hi] (whole zone-map blocks, except at the ends of the queried range);
             // emit(e, row_ptr) returns false to stop the scan. It only reads shared state, so pieces may run it in parallel.
-            auto scan_rows = [&](unsigned long long int chunk_lo, unsigned long long int chunk_hi, auto &&emit) {
+            // chunk_base is the chunk's first row (epoch chunk_lo) as ScanUnderReadLock / ScanRegionOrdered hand it over: a frozen block's rows are only
+            // there (decoded), never in the mapping.
+            auto scan_rows = [&](const char *chunk_base, unsigned long long int chunk_lo, unsigned long long int chunk_hi, auto &&emit) {
             bool stop = false;
             unsigned long long int epoch_time = chunk_lo;
             while (epoch_time <= chunk_hi) {
@@ -1430,8 +1432,7 @@ XStore::RunState XStore::FindByValueRun(FindByValueJob &job, const std::function
                     for (; it != bitmap_candidate_rows.end() && *it < block_start_row + rows_per_block; ++it) {
                         unsigned long long int e = curr_ts.first_epoch + *it;
                         if (e < chunk_lo || e > chunk_hi) continue; // clip to this chunk (inside the queried range)
-                        const char *row_ptr = static_cast<const char*>(mapped_base)
-                                              + (e - curr_ts.first_epoch) * cfg_struct.rowlength();
+                        const char *row_ptr = chunk_base + (e - chunk_lo) * cfg_struct.rowlength();
                         if (!row_still_matches(row_ptr)) continue; // stale directory entry
                         if (!emit(e, row_ptr)) { stop = true; break; }
                     }
@@ -1445,8 +1446,7 @@ XStore::RunState XStore::FindByValueRun(FindByValueJob &job, const std::function
 
                 if (must_scan && column_idx >= 0) {
                     for (unsigned long long int e = epoch_time; e <= block_end_epoch; e++) {
-                        const char *row_ptr = static_cast<const char*>(mapped_base)
-                                              + (e - curr_ts.first_epoch) * cfg_struct.rowlength();
+                        const char *row_ptr = chunk_base + (e - chunk_lo) * cfg_struct.rowlength();
                         if (row_still_matches(row_ptr) && !emit(e, row_ptr)) { stop = true; break; }
                     }
                 }
@@ -1462,9 +1462,9 @@ XStore::RunState XStore::FindByValueRun(FindByValueJob &job, const std::function
             unsigned long long int parked_epoch = 0;
             const xstore::scanlock::OrderedScan ordered = xstore::scanlock::ScanRegionOrdered(
                     target_file_path, mapped_base, first_offset, region_length, cfg_struct.rowlength(), iter_epoch - curr_ts.first_epoch,
-                    [&](const char *, unsigned long long rows, unsigned long long row_offset, std::string &out) {
+                    [&](const char *rows_base, unsigned long long rows, unsigned long long row_offset, std::string &out) {
                         const unsigned long long int lo = iter_epoch + row_offset;
-                        scan_rows(lo, lo + rows - 1, [&](unsigned long long int e, const char *row_ptr) {
+                        scan_rows(rows_base, lo, lo + rows - 1, [&](unsigned long long int e, const char *row_ptr) {
                             XStoreWireEncode::EncodeQueryResponseEntry(out, e, row_ptr, layout);
                             return true;
                         });
@@ -1498,7 +1498,7 @@ XStore::RunState XStore::FindByValueRun(FindByValueJob &job, const std::function
             } else {
                 xstore::scanlock::ScanUnderReadLock(
                     target_file_path, mapped_base, first_offset, region_length, cfg_struct.rowlength(), iter_epoch - curr_ts.first_epoch,
-                    [&](const char *, unsigned long long rows, unsigned long long row_offset) {
+                    [&](const char *rows_base, unsigned long long rows, unsigned long long row_offset) {
                         // Between two scan chunks nothing is in flight: every earlier chunk's output is in chunk_buf or was emitted by after().
                         if (consumed_any && should_park()) {
                             parked = true;
@@ -1507,7 +1507,7 @@ XStore::RunState XStore::FindByValueRun(FindByValueJob &job, const std::function
                         }
                         consumed_any = true;
                         const unsigned long long int lo = iter_epoch + row_offset;
-                        return scan_rows(lo, lo + rows - 1, emit_match);
+                        return scan_rows(rows_base, lo, lo + rows - 1, emit_match);
                     },
                     [&] {
                         for (std::string &full : ready) emit_chunk(std::move(full), false);

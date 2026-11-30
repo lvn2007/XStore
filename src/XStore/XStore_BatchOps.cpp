@@ -3,6 +3,7 @@
 #include "include/XStore/XStore_ChunkPool.h"
 #include "include/XStore/XStore_WalRing.h"
 #include "include/XStore/XStore_PreadPool.h"
+#include "include/XStore/XStore_FrozenFile.h"
 #include "include/XStore/XStore_WireEncode.h"
 #include "include/DataStructs/TimeStruct.h"
 #include "include/DataStructs/FileRangeLock.h"
@@ -13,6 +14,7 @@
 #include <execution>
 #include <fcntl.h>
 #include <filesystem>
+#include <optional>
 #include <limits>
 #include <unistd.h>
 
@@ -238,7 +240,10 @@ XStore::RunState XStore::BatchQueryRun(BatchQueryJob &job, const std::function<v
 
     const std::string &db_base_path_str = CachedDbBasePath(db_name);
 
+    // The reply carries one status, the last one set, except that an [ERROR] is never replaced by a later [WARNING] (a missing year file in a
+    // later group must not hide rows that could not be read).
     auto set_warning = [&](const char *tag, const std::string &body) {
+        if (job.has_warning && job.last_warning.starts_with("[ERROR] ") && std::string_view(tag) != "[ERROR] ") return;
         job.has_warning = true;
         job.last_warning = tag;
         job.last_warning += body;
@@ -339,6 +344,13 @@ XStore::RunState XStore::BatchQueryRun(BatchQueryJob &job, const std::function<v
             continue;
         }
         int fd = *fd_handle;
+        // A row that could not be read (an I/O error, or a frozen block that could not be decoded) is unknown, not absent: it is left out and
+        // the reply says so.
+        bool read_failed = false;
+        std::atomic<bool> wave_read_failed{false};
+        const auto report_read_failure = [&] {
+            if (read_failed) set_warning("[ERROR] ", fmt::format("[BATCH QUERY] [DB: {}] - Some rows of {}.XSTORE could not be read", db_name, year_key));
+        };
 
         // BatchQuery's whole reason for pread-not-mmap is a scattered,
         // request-order access pattern (see the comment on that above) --
@@ -392,9 +404,11 @@ XStore::RunState XStore::BatchQueryRun(BatchQueryJob &job, const std::function<v
 
                 // A short read (or an error) must not leave the previous row, possibly another DB's, in the buffer: the unread bytes
                 // are zero, i.e. a hole.
-                const ssize_t pread_ret = pread(fd, buffer_in.data(), row_len, static_cast<off_t>(offset));
+                // Frozen-aware: the map is looked up per call, under the runs' READ locks.
+                const ssize_t pread_ret = xstore::frozen::Pread(target_file, fd, buffer_in.data(), row_len, static_cast<off_t>(offset));
                 const size_t got = pread_ret > 0 ? static_cast<size_t>(pread_ret) : 0;
                 if (got < row_len) std::memset(buffer_in.data() + got, 0, row_len - got);
+                if (pread_ret < 0) read_failed = true;
 
                 // A hole is OMITTED here, not encoded as an empty entry (unlike RangeQuery). So is a slot damaged on disk (a marker
                 // other than 0 or 1, or an impossible column count: LiveAndSane logs it, rate-limited): spec section 4, reads never
@@ -410,6 +424,7 @@ XStore::RunState XStore::BatchQueryRun(BatchQueryJob &job, const std::function<v
                     chunk_buf = xstore::ChunkPool::Instance().Take(chunk_size_bytes + 4096);
                 }
             }
+            report_read_failure();
             continue;
         }
 
@@ -449,6 +464,7 @@ XStore::RunState XStore::BatchQueryRun(BatchQueryJob &job, const std::function<v
         for (size_t wave_start = start; wave_start < indices.size(); wave_start += wave_rows) {
             // Between two waves nothing is in flight: every row read so far is in chunk_buf or was emitted. The locks go with the guard.
             if (consumed_any && should_park()) {
+                report_read_failure();
                 job.group = group;
                 job.position = wave_start;
                 return RunState::kParked;
@@ -462,10 +478,12 @@ XStore::RunState XStore::BatchQueryRun(BatchQueryJob &job, const std::function<v
                 const unsigned long long int offset = (timestamp - this_ts.first_epoch) * row_len;
                 // Same short-read rule as the serial path above.
                 char *slot = wave_buf.data() + local_i * row_len;
-                const ssize_t pread_ret = pread(fd, slot, row_len, static_cast<off_t>(offset));
+                const ssize_t pread_ret = xstore::frozen::Pread(target_file, fd, slot, row_len, static_cast<off_t>(offset));
                 const size_t got = pread_ret > 0 ? static_cast<size_t>(pread_ret) : 0;
                 if (got < row_len) std::memset(slot + got, 0, row_len - got);
+                if (pread_ret < 0) wave_read_failed.store(true, std::memory_order_relaxed);
             });
+            if (wave_read_failed.load(std::memory_order_relaxed)) read_failed = true;
 
             for (size_t local_i = 0; local_i < wave_end - wave_start; local_i++) {
                 const char *row_ptr = wave_buf.data() + local_i * row_len;
@@ -484,6 +502,7 @@ XStore::RunState XStore::BatchQueryRun(BatchQueryJob &job, const std::function<v
                 }
             }
         }
+        report_read_failure();
     }
 
     finish(std::move(chunk_buf));
@@ -608,17 +627,37 @@ XStore_Proto::BatchDelete_REP XStore::BatchDelete(XStore_Proto::BatchDelete_REQ 
         // the requested points. thread_local scratch, reused: the guard is gone before the next year-group refills it.
         thread_local std::vector<unsigned long long int> lock_offsets;
         thread_local std::vector<FileRangeLock::Run> lock_runs;
+        // As in BatchQuery, a huge group's scratch is given back: at the end of the group, however it ends (the thaw below still reads it).
+        const struct ShrinkAtExit {
+            std::vector<unsigned long long int> &offsets;
+            ~ShrinkAtExit() {
+                if (offsets.capacity() > BATCH_LOCK_OFFSETS_KEEP) std::vector<unsigned long long int>().swap(offsets);
+            }
+        } shrink_lock_offsets{lock_offsets};
         lock_offsets.resize(indices.size());
         for (size_t i = 0; i < indices.size(); i++) {
             lock_offsets[i] = (proto_from_client->timestamp(indices[i]) - this_ts.first_epoch) * cfg_struct.rowlength();
         }
         BuildLockRuns(lock_offsets.data(), lock_offsets.size(), cfg_struct.rowlength(),
                       XStoreTunables::BATCH_DELETE_MAX_RUN_LOCKS, lock_runs);
-        if (lock_offsets.capacity() > BATCH_LOCK_OFFSETS_KEEP) std::vector<unsigned long long int>().swap(lock_offsets);   // as in BatchQuery
 
         {
-            // Lock prior to file OP
-            FileRangeLockRunsGuard guard(target_file, lock_runs.data(), lock_runs.size(), FileRangeLock::LockType::WRITE);
+            // Lock prior to file OP. Cold-block compression: the rows' frozen blocks are thawed first (a punch inside an image destroys the
+            // block), and the locks kept only once all of them are raw (XStore_FrozenFile.h, "writers"). A refused group fails its rows.
+            std::optional<FileRangeLockRunsGuard> guard;
+            try {
+                if (!xstore::frozen::LockThawedRows(
+                        target_file, fd, lock_offsets.data(), lock_offsets.size(), static_cast<uint16_t>(cfg_struct.rowlength()),
+                        [&] { guard.emplace(target_file, lock_runs.data(), lock_runs.size(), FileRangeLock::LockType::WRITE); }, [&] { guard.reset(); },
+                        [&] { return !CfgEpochCurrent(db_name, cfg_epoch); })) {
+                    return removed_meanwhile();
+                }
+            } catch (const std::exception &e) {
+                if (failed_count == 0) first_failure = e.what();
+                failed_count += static_cast<int>(indices.size());
+                spdlog::error("[BATCH DELETE] [DB: {}] - {} item(s) in {}.XSTORE not deleted: {}", db_name, indices.size(), year_key, e.what());
+                continue;
+            }
 
             // The binding check (see UnaryDelete): after the open and the locks, before the zone map or any punch.
             // Per request: one CfgEpoch load; per year-group: two more (before the open and here), none per row.

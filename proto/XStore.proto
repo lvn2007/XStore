@@ -474,6 +474,7 @@ message Request {
     TopK_REQ topk = 25;
     FindByValue_REQ findbyvalue = 26;
     FindByPattern_REQ findbypattern = 27;
+    Freeze_REQ freeze = 28;
   }
   // Client's remaining patience for this call, filled from XStoreClient's timeout_ms when >= 0 (0 = none sent).
   // The server turns this into a deadline when a worker picks the request up: a request whose deadline has
@@ -625,6 +626,24 @@ message RangeQuery_REP {
 // --- RANGE DELETE
 message RangeDelete_REP {
   string deleteStatus = 1;
+}
+
+// --- FREEZE / THAW: the operator command of cold-block compression (docs/superpowers/specs/2026-11-22-cold-block-compression-design.md).
+message Freeze_REQ {
+  string dbName = 1;
+  uint32 year = 2;        // 0 = every year of the database
+  bool thaw = 3;
+  uint32 maxBlocks = 4;   // 0 = no limit: the call stops once this many blocks were frozen (thawed); skipped and failed blocks do not count
+}
+message Freeze_REP {
+  string status = 1;
+  uint64 blocksChanged = 2;
+  uint64 blocksSkipped = 3;     // not freezable or not compressible
+  uint64 diskBytesBefore = 4;   // real disk usage (st_blocks) of the year files visited
+  uint64 diskBytesAfter = 5;
+  uint64 blocksFailed = 6;      // an I/O error, a journal write failure, a damaged image (thaw), a file that failed during the call: the status is
+                                // then [ERROR]. A year already failed before the call is not counted: it is named as not finished, under [WARNING], or
+                                // in the [ERROR] text when a block failed in the same call ([ERROR] wins)
 }
 
 // --- MIN

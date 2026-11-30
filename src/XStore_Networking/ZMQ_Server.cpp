@@ -200,6 +200,19 @@ class ReplyWriter {
         }
         // Ends the reply with a status instead of the rest of its rows (a client that does not take it).
         void StopWith(const char *why) { Stop(why); }
+        // Ends the reply of a handler that threw (a scan over frozen blocks that could not decode them, say): with its stop frame carrying
+        // `status` when it has one, so the client sees an error instead of a reply that looks complete but is short (plan amendment F7).
+        // Otherwise (no stop frame for this request type) the empty last frame of Finish().
+        void FailWith(const std::string &status) {
+            if (state == State::DONE || parked) return;
+            if (!make_stop_frame) {
+                Finish();
+                return;
+            }
+            const std::string frame = make_stop_frame(status);
+            zmq::message_t message(frame.data(), frame.size());
+            SendFrame(message, true);
+        }
 
         // A frame after the reply's last one is dropped: sent bare it would
         // reach the broker as a second reply and queue this worker twice.
@@ -381,6 +394,57 @@ void SendProto(ReplyWriter &writer, const T &msg) {
     zmq::message_t reply(size);
     msg.SerializeWithCachedSizesToArray(static_cast<uint8_t*>(reply.data()));
     writer.Send(reply, true);
+}
+
+// The error reply of a request whose handler threw, for the request types that set no stop frame of their own (the one-reply aggregates, UnaryQuery
+// and Freeze): a reply whose opStatus (querystatus, status) carries the error. Null for the others (they end with an empty frame, as before).
+template <typename Rep>
+std::string OpStatusReply(const std::string &status) {
+    Rep rep;
+    rep.set_opstatus(status);
+    return rep.SerializeAsString();
+}
+// No exception text: it can carry server paths. The log line next to each catch has it.
+constexpr const char *HANDLER_ERROR_STATUS =
+    "[ERROR] [NETWORKING] - The request failed on the server (see the server log); any rows sent before this point are an incomplete answer";
+std::function<std::string(const std::string &)> ErrorReplyFor(XStore_Proto::Request::PayloadCase payload) {
+    switch (payload) {
+        case XStore_Proto::Request::kUnaryquery:
+            return [](const std::string &status) {
+                XStore_Proto::UnaryQuery_REP rep;
+                rep.set_querystatus(status);
+                return rep.SerializeAsString();
+            };
+        case XStore_Proto::Request::kMin: return OpStatusReply<XStore_Proto::Min_REP>;
+        case XStore_Proto::Request::kMax: return OpStatusReply<XStore_Proto::Max_REP>;
+        case XStore_Proto::Request::kSum: return OpStatusReply<XStore_Proto::Sum_REP>;
+        case XStore_Proto::Request::kAvg: return OpStatusReply<XStore_Proto::Avg_REP>;
+        case XStore_Proto::Request::kVariance: return OpStatusReply<XStore_Proto::Variance_REP>;
+        case XStore_Proto::Request::kStddev: return OpStatusReply<XStore_Proto::Stddev_REP>;
+        case XStore_Proto::Request::kExists: return OpStatusReply<XStore_Proto::Exists_REP>;
+        case XStore_Proto::Request::kOhlc: return OpStatusReply<XStore_Proto::Ohlc_REP>;
+        case XStore_Proto::Request::kPercentile: return OpStatusReply<XStore_Proto::Percentile_REP>;
+        case XStore_Proto::Request::kDistinctcount: return OpStatusReply<XStore_Proto::DistinctCount_REP>;
+        case XStore_Proto::Request::kTopk: return OpStatusReply<XStore_Proto::TopK_REP>;
+        case XStore_Proto::Request::kFreeze:
+            return [](const std::string &status) {
+                XStore_Proto::Freeze_REP rep;
+                rep.set_status(status);
+                return rep.SerializeAsString();
+            };
+        default: return nullptr;
+    }
+}
+// Ends the reply of a handler that threw, with the stop frame of `payload`'s type if ErrorReplyFor has one (else the one the writer holds). Building
+// the error reply allocates and can throw again (the machine is out of memory, say): the reply is then ended empty, because a request with no reply
+// never frees its worker.
+void FailOrFinish(ReplyWriter &writer, XStore_Proto::Request::PayloadCase payload) {
+    try {
+        if (auto error_reply = ErrorReplyFor(payload)) writer.SetStopFrame(std::move(error_reply));
+        writer.FailWith(HANDLER_ERROR_STATUS);
+    } catch (...) {
+        try { writer.Finish(); } catch (...) {}
+    }
 }
 }  // namespace
 
@@ -635,11 +699,11 @@ void ZmqServer::WorkerLoop(const std::string &server_addr, int worker_index) {
                 else ServeParkable(my_store, writer, reply, parked_);
             } catch (const std::exception &e) {
                 if (auto *ze = dynamic_cast<const zmq::error_t *>(&e); ze != nullptr && ze->num() == ETERM) throw;
-                spdlog::error("[NETWORKING] - Resumed reply threw ({}), ending it", e.what());
-                try { writer.Finish(); } catch (...) {}
+                spdlog::error("[NETWORKING] - Resumed reply threw ({}), ending it with an error", e.what());
+                FailOrFinish(writer, XStore_Proto::Request::PAYLOAD_NOT_SET);
             } catch (...) {
-                spdlog::error("[NETWORKING] - Resumed reply threw a non-std exception, ending it");
-                try { writer.Finish(); } catch (...) {}
+                spdlog::error("[NETWORKING] - Resumed reply threw a non-std exception, ending it with an error");
+                FailOrFinish(writer, XStore_Proto::Request::PAYLOAD_NOT_SET);
             }
             // A worker that served a stretch of a parked reply does not busy-poll for its next request: it blocks. The busy-poll
             // (ZMQ_ADAPTIVE_POLL_WINDOW_US) pays off after a request that was short, but a resumed stretch comes after a pickup that was itself a wake-up,
@@ -763,13 +827,13 @@ void ZmqServer::WorkerLoop(const std::string &server_addr, int worker_index) {
         // MaybeGrowColumnCount, but bounding one known input is not the
         // same as surviving an unknown one).
         //
-        // Deliberately just a net, not an error-handling redesign: reply
-        // the same way this loop's other "can't produce a real answer"
-        // paths already do -- a single empty frame, which unblocks the
-        // client's REQ socket instead of leaving it waiting forever -- log,
-        // and keep serving. ReplyWriter::Finish sends nothing if the reply
-        // was already complete and only the terminating frame if a streamed
-        // reply was cut short, so the request still gets exactly one reply.
+        // Deliberately just a net, not an error-handling redesign: log, keep
+        // serving, and end the reply with ReplyWriter::FailWith -- the
+        // request's stop frame carrying an [ERROR] status where it has one
+        // (the streamed types, and the one-reply aggregates and UnaryQuery
+        // through ErrorReplyFor), else an empty frame. Either unblocks the
+        // client's REQ socket; FailWith sends nothing if the reply was
+        // already complete, so the request still gets exactly one reply.
         try {
             switch (client_request->payload_case()) {
                 // INFO
@@ -1017,6 +1081,14 @@ void ZmqServer::WorkerLoop(const std::string &server_addr, int worker_index) {
                     break;
                 }
 
+                // FREEZE / THAW (cold-block compression operator command)
+                case XStore_Proto::Request::kFreeze: {
+                    const auto &req = client_request->freeze();
+                    XStore_Proto::Freeze_REP rep = my_store.FreezeDatabase(req.dbname(), req.year(), req.thaw(), req.maxblocks());
+                    SendProto(writer, rep);
+                    break;
+                }
+
                 // RANGE DELETE
                 case XStore_Proto::Request::kRangedelete: {
                     const auto &req = client_request->rangedelete();
@@ -1148,11 +1220,11 @@ void ZmqServer::WorkerLoop(const std::string &server_addr, int worker_index) {
             // Context shut down mid-request (the reply send failed): not an
             // error, unwind to WorkerRoutine.
             if (auto *ze = dynamic_cast<const zmq::error_t *>(&e); ze != nullptr && ze->num() == ETERM) throw;
-            spdlog::error("[NETWORKING] - Request handler threw ({}), replying empty and continuing", e.what());
-            try { writer.Finish(); } catch (...) {}
+            spdlog::error("[NETWORKING] - Request handler threw ({}), replying with an error and continuing", e.what());
+            FailOrFinish(writer, client_request->payload_case());
         } catch (...) {
-            spdlog::error("[NETWORKING] - Request handler threw a non-std exception, replying empty and continuing");
-            try { writer.Finish(); } catch (...) {}
+            spdlog::error("[NETWORKING] - Request handler threw a non-std exception, replying with an error and continuing");
+            FailOrFinish(writer, client_request->payload_case());
         }
     }
 }

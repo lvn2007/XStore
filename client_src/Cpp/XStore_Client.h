@@ -1660,6 +1660,20 @@ class XStoreClient {
       }
   }
 
+  XStore_Proto::Freeze_REP FreezeRequest(std::string_view db_name, uint32_t year, bool thaw, uint32_t max_blocks) {
+      XStore_Proto::Request to_server;
+      auto *payload = to_server.mutable_freeze();
+      payload->set_dbname(std::string(db_name));
+      payload->set_year(year);
+      payload->set_thaw(thaw);
+      payload->set_maxblocks(max_blocks);
+      XStore_Proto::Freeze_REP rep = SendRecv<XStore_Proto::Freeze_REP>(to_server);
+      // Every status of a server with Freeze starts with a tag. An empty reply comes from a server that predates Freeze (it does not know the
+      // request) or from one that failed while replying, possibly after changing blocks.
+      if (rep.status().empty()) rep.set_status("[ERROR] - The server sent no status: it predates Freeze/Thaw, or it failed while replying");
+      return rep;
+  }
+
  public:
   // Threads used to parse a big reply of rows -- RangeQuery, BatchQuery, FindByValue, FindByPattern (and, once it is built, to encode a big
   // BatchInsert). 0 (the default) is adaptive: the
@@ -2147,6 +2161,17 @@ class XStoreClient {
       payload->set_endtime(end_time);
       payload->set_dbname(std::string(db_name));
       return SendRecv<XStore_Proto::RangeDelete_REP>(to_server).deletestatus();
+  }
+
+  // Cold-block compression operator command (docs/superpowers/specs/2026-11-22-cold-block-compression-design.md): compresses the freezable blocks of a
+  // database (year 0) or of one year in place; max_blocks bounds the blocks one call CHANGES (0 = no limit). Thaw undoes it. Off by default: nothing is
+  // frozen unless asked. It runs on a server worker thread and returns when done. max_blocks does not bound the call's time: blocks that are skipped
+  // (they do not compress) are still read and compressed, so over such data one call walks the whole database; allow for that in the receive timeout.
+  [[nodiscard]] XStore_Proto::Freeze_REP Freeze(std::string_view db_name, uint32_t year = 0, uint32_t max_blocks = 0) {
+      return FreezeRequest(db_name, year, false, max_blocks);
+  }
+  [[nodiscard]] XStore_Proto::Freeze_REP Thaw(std::string_view db_name, uint32_t year = 0, uint32_t max_blocks = 0) {
+      return FreezeRequest(db_name, year, true, max_blocks);
   }
 
   // ==== Aggregates ====

@@ -6,6 +6,7 @@
 #include "include/XStore/XStore_Indexer.h"
 #include "include/XStore/XStore_WalCheckpoint.h"
 #include "include/DataStructs/FileRangeLock.h"
+#include "include/XStore/XStore_FrozenFile.h"
 #include "include/DataStructs/TimeStruct.h"
 #include <spdlog/fmt/fmt.h>
 #include "include/Logger/Logger.h"
@@ -18,6 +19,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <sys/mman.h>
@@ -372,7 +374,23 @@ bool XStore::ApplyWalRecord(const WalRecord &record_to_apply, const std::shared_
             lock_runs.push_back({offsets[i], row_length});
         }
     }
-    FileRangeLockRunsGuard guard(target_file, lock_runs.data(), lock_runs.size());
+    // Cold-block compression: a frozen block these rows live in is thawed first, and the lock is only kept once none of them is frozen (the
+    // overwrite check's pread and the inline fold below then read raw rows). A refused write fails the record before anything is marked or
+    // written (plan amendments D4, F9), as the index pins above do.
+    std::optional<FileRangeLockRunsGuard> guard;
+    try {
+        // The lock is constructed inside this try: if that throws, only this record fails, not the writer's whole batch.
+        if (!xstore::frozen::LockThawedRows(
+                target_file, fd, offsets.data(), offsets.size(), static_cast<uint16_t>(row_length),
+                [&] { guard.emplace(target_file, lock_runs.data(), lock_runs.size()); }, [&] { guard.reset(); },
+                [&] { return !CfgEpochCurrent(record_to_apply.db_name, record_to_apply.cfg_epoch); })) {
+            return drop_stale();   // the DB was removed
+        }
+    } catch (const std::exception &e) {
+        spdlog::error("[WAL APPLY] [DB: {}] - {} row(s) of {}.XSTORE not applied: {}", record_to_apply.db_name, row_count, first_ts.year, e.what());
+        walring::Dirty().NoteRingMarkOnly(ring, target_file, ring_lsn_end);
+        return false;
+    }
 
     // Thread-local scratch buffer, grown to fit the largest run applied so
     // far and reused across calls -- avoids a heap allocation per run.
@@ -532,7 +550,7 @@ bool XStore::ApplyWalRecord(const WalRecord &record_to_apply, const std::shared_
             // A record without a layout cannot be read back: handled as a failed read-back (never the case: every
             // non-replayed record has one, and a replayed one took the branch above).
             if (record_to_apply.layout == nullptr ||
-                !FoldStoredRows(fd, *record_to_apply.layout, record_to_apply.tracked_column_count, catidx_width, fold_runs,
+                !FoldStoredRows(fd, target_file, *record_to_apply.layout, record_to_apply.tracked_column_count, catidx_width, fold_runs,
                                 zmap, catidx)) {
                 // The read-back failed: the run is written but not (or only partly) folded. Its marks stay, so no query
                 // trusts its blocks (min/max/sum and the bloom are scanned), it is inexact, and the dirty sidecars are

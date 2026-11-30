@@ -490,6 +490,13 @@ add_library(xstore_core STATIC
         src/XStore/XStore_PatternMatch.cpp
         include/XStore/XStore_PatternMatch.h
         src/XStore/XStore_Crc32c.cpp
+        src/XStore/XStore_FrozenBlock.cpp
+        include/XStore/XStore_FrozenBlock.h
+        src/XStore/XStore_FreezeMap.cpp
+        include/XStore/XStore_FreezeMap.h
+        src/XStore/XStore_FrozenFile.cpp
+        include/XStore/XStore_FrozenFile.h
+        src/XStore/XStore_FreezeAdmin.cpp
         src/XStore/XStore_SysStats.cpp
         include/XStore/XStore_SysStats.h
         src/XStore/XStore_UnaryOps.cpp

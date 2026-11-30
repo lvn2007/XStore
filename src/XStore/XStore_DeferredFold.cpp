@@ -1,4 +1,5 @@
 #include "include/XStore/XStore.h"
+#include "include/XStore/XStore_FrozenFile.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -9,11 +10,11 @@ namespace {
 
 constexpr size_t FOLD_SLICE_BYTES = size_t{1} << 20;   // the bound the live widen holds a READ lock for
 
-// Reads len bytes at offset; bytes past the end of the file read as zero (rows beyond EOF are holes).
-bool PreadOrZero(int fd, char *buf, size_t len, off_t offset) {
+// Reads len bytes at offset (frozen blocks decoded); bytes past the end of the file read as zero (rows beyond EOF are holes).
+bool PreadOrZero(const std::string &data_path, int fd, char *buf, size_t len, off_t offset) {
     size_t done = 0;
     while (done < len) {
-        const ssize_t n = pread(fd, buf + done, len - done, offset + static_cast<off_t>(done));
+        const ssize_t n = xstore::frozen::Pread(data_path, fd, buf + done, len - done, offset + static_cast<off_t>(done));
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -27,7 +28,7 @@ bool PreadOrZero(int fd, char *buf, size_t len, off_t offset) {
 
 }  // namespace
 
-bool XStore::FoldStoredRows(int data_fd, const xstore::layout::RowLayout &layout, uint32_t tracked_column_count, uint32_t catidx_column_limit,
+bool XStore::FoldStoredRows(int data_fd, const std::string &data_path, const xstore::layout::RowLayout &layout, uint32_t tracked_column_count, uint32_t catidx_column_limit,
                             const std::vector<xstore::IndexRun> &runs, ZoneMapFile &zmap, CatIdxFile &catidx) {
     thread_local RebuildScratch scratch;
     scratch.layout = &layout;
@@ -39,7 +40,7 @@ bool XStore::FoldStoredRows(int data_fd, const xstore::layout::RowLayout &layout
             const uint64_t first_row = run.first_row + done;
             const size_t bytes = static_cast<size_t>(rows) * row_length;
             if (scratch.scan_buffer.size() < bytes) scratch.scan_buffer.resize(bytes);
-            if (!PreadOrZero(data_fd, scratch.scan_buffer.data(), bytes, static_cast<off_t>(first_row * row_length))) return false;
+            if (!PreadOrZero(data_path, data_fd, scratch.scan_buffer.data(), bytes, static_cast<off_t>(first_row * row_length))) return false;
             scratch.zmap.Clear();
             scratch.catidx.Clear();
             scratch.zmap.pad_to = tracked_column_count;

@@ -2,6 +2,7 @@
 #define XSTORE_XSTORE_INTERNAL_H
 
 #include "include/XStore/XStore.h"
+#include "include/XStore/XStore_FreezeMap.h"
 #include "include/XStore/XStore_Indexer.h"
 #include "include/DataStructs/TimeStruct.h"
 #include <spdlog/fmt/fmt.h>
@@ -376,6 +377,7 @@ bool XStore::MultiRowInsertRows(Rows &rows, const std::string &requested_db_name
     // on BatchInsert_REQ / RangeInsert_REQ in XStore.proto.
     bool any_sync_failed = false;
     bool any_overloaded = false;   // a SYNC group failed because the WAL ring was full
+    std::string blocked_note;      // years refused before enqueue (see UnaryInsert)
     // Rows the layout refused (too large, wrong kind, out of range, ...): counted so the reply can say so, with the first one's reason.
     size_t rejected_rows = 0;
     unsigned long long int first_rejected_ts = 0;
@@ -465,6 +467,12 @@ bool XStore::MultiRowInsertRows(Rows &rows, const std::string &requested_db_name
 
     for (WalRecord &record : records) {
         const unsigned short int year_key = record.year;   // the record is moved away below
+        // Per year group, not once per request: a removal can keep a map between two groups' enqueues. One relaxed load while nothing was kept.
+        if (xstore::frozen::FreezeRegistry::AnyKept() && xstore::frozen::YearBlocked(CachedYearFilePath(db_base_path_str, year_key))) [[unlikely]] {
+            any_sync_failed = true;
+            blocked_note += fmt::format("; {}.XSTORE is {}", year_key, kYearBlockedText);
+            continue;
+        }
         // BYPASS applies straight to the data file on this thread, same as
         // UnaryInsert's BYPASS path -- no WAL record ever written for it.
         // Everything else (SYNC/ASYNC) hands off to the WAL: EnqueueWalRecord
@@ -498,6 +506,7 @@ bool XStore::MultiRowInsertRows(Rows &rows, const std::string &requested_db_name
         std::string err_msg = fmt::format("[{}] [DB: {}] - Inserted {} elements, but the write failed for at least one group",
                                            op, db_name, accepted_rows);
         if (any_overloaded) err_msg += std::string("; ") + kWalOverloadedText;
+        err_msg += blocked_note;
         if (rejected_rows != 0) err_msg += "; " + rejected_note;
         SetTaggedStatus(return_data->mutable_insertstatus(), "[ERROR] ", err_msg);
         spdlog::error(err_msg);

@@ -104,6 +104,18 @@ void ErasePrefix(Shard &shard, const std::string &prefix) {
     shard.count = write;
 }
 
+// Called before an insert that may evict the shard's LRU tail: a victim a request still holds is remembered (weakly), so a removal of its file waits
+// for that holder too. use_count() is exact enough here: a new copy is only made from the cache's entry under the shard mutex, which the caller holds.
+template <typename Shard>
+void RememberHeldVictim(Shard &shard) {
+    if (shard.count != shard.entries.size()) return;
+    const typename Shard::Entry &victim = shard.entries[shard.count - 1];
+    if (victim.value.use_count() <= 1) return;
+    shard.evicted_held.erase(std::remove_if(shard.evicted_held.begin(), shard.evicted_held.end(), [](const auto &e) { return e.second.expired(); }),
+                             shard.evicted_held.end());
+    shard.evicted_held.emplace_back(victim.key, victim.value);
+}
+
 } // namespace
 
 std::shared_ptr<void> XStore::GetOrMapFile(const std::string &target_file, size_t row_length, unsigned long long total_rows) {
@@ -198,7 +210,8 @@ std::shared_ptr<void> XStore::GetOrMapFile(const std::string &target_file, size_
     // reference is dropped there, if some other thread is still holding a
     // copy of that entry's shared_ptr from an earlier GetOrMapFile() call,
     // the deleter (and its munmap()) doesn't run until that copy is
-    // released too.
+    // released too. A removal of its file waits for that holder.
+    RememberHeldVictim(shard);
     InsertAtFront(shard, MmapShard::Entry{target_file, owner});
 
     return std::shared_ptr<void>(owner, owner->base);
@@ -272,17 +285,8 @@ std::shared_ptr<int> XStore::GetOrOpenFile(const std::string &target_file, size_
     // copy of that entry's shared_ptr from an earlier GetOrOpenFile() call,
     // the deleter (and its close()) doesn't run until that copy is
     // released too.
-    // Such a still-held victim is remembered (weakly) so a removal of its file waits for its holder as well. use_count()
-    // is exact here: a copy is only made under this mutex.
-    if (shard.count == shard.entries.size()) {
-        FdShard::Entry &victim = shard.entries[shard.count - 1];
-        if (victim.value.use_count() > 1) {
-            shard.evicted_held.erase(std::remove_if(shard.evicted_held.begin(), shard.evicted_held.end(),
-                                                    [](const auto &e) { return e.second.expired(); }),
-                                     shard.evicted_held.end());
-            shard.evicted_held.emplace_back(victim.key, victim.value);
-        }
-    }
+    // A removal of its file waits for that holder.
+    RememberHeldVictim(shard);
     InsertAtFront(shard, FdShard::Entry{target_file, owner});
 
     return owner;
@@ -295,68 +299,62 @@ bool XStore::IsFdCached(const std::string &target_file) {
 }
 
 namespace {
-// Moves the still-held evicted fds whose key matches into `erased` (expired ones are just dropped). Caller holds the
+// Moves the still-held evicted handles whose key matches into `erased` (expired ones are just dropped). Caller holds the
 // shard mutex.
-template <typename Match>
-void TakeEvictedHeld(XStore::FdShard &shard, const Match &match, std::vector<std::shared_ptr<int>> *erased) {
+template <typename Shard, typename Match, typename Handle>
+void TakeEvictedHeld(Shard &shard, const Match &match, std::vector<std::shared_ptr<Handle>> *erased) {
     auto &held = shard.evicted_held;
     held.erase(std::remove_if(held.begin(), held.end(), [&](const auto &e) {
                    if (!match(e.first)) return e.second.expired();
-                   if (std::shared_ptr<int> fd = e.second.lock(); fd && erased != nullptr) erased->push_back(std::move(fd));
+                   if (auto handle = e.second.lock(); handle && erased != nullptr) erased->push_back(std::move(handle));
                    return true;
                }),
                held.end());
 }
-} // namespace
 
-void XStore::EraseOpenFile(const std::string &target_file, std::vector<std::shared_ptr<int>> *erased) {
-    FdShard &shard = fd_shards[std::hash<std::string>{}(target_file) % FD_SHARD_COUNT];
-    std::lock_guard<std::mutex> lock(shard.mutex);
-
-    // Only drops the cache's reference -- see FdShard's comment. If a
-    // caller is still mid-pwrite()/pread() on a copy of this fd's
-    // shared_ptr, close() is deferred until that copy is released too.
-    TakeEvictedHeld(shard, [&target_file](const std::string &key) { return key == target_file; }, erased);
-    size_t idx = FindIndex(shard, target_file);
-    if (idx == shard.count) {
-        return;
-    }
+// Drops the one entry (and tracked evicted handle) of exactly `target`; the handles go to `erased`. Caller holds the shard mutex.
+template <typename Shard, typename Handle>
+void EraseOneCollecting(Shard &shard, const std::string &target, std::vector<std::shared_ptr<Handle>> *erased) {
+    TakeEvictedHeld(shard, [&target](const std::string &key) { return key == target; }, erased);
+    const size_t idx = FindIndex(shard, target);
+    if (idx == shard.count) return;
     if (erased != nullptr) erased->push_back(shard.entries[idx].value);
     EraseAtIndex(shard, idx);
 }
 
+// The same for every key under `prefix`.
+template <typename Shard, typename Handle>
+void ErasePrefixCollecting(Shard &shard, const std::string &prefix, std::vector<std::shared_ptr<Handle>> *erased) {
+    const auto under_prefix = [&prefix](const std::string &key) { return key.compare(0, prefix.size(), prefix) == 0; };
+    TakeEvictedHeld(shard, under_prefix, erased);
+    if (erased != nullptr) {
+        for (size_t i = 0; i < shard.count; ++i) {
+            if (under_prefix(shard.entries[i].key)) erased->push_back(shard.entries[i].value);
+        }
+    }
+    ErasePrefix(shard, prefix);
+}
+} // namespace
+
+// Erasing only drops the cache's reference (see FdShard's and MmapShard's comments): a caller still mid-read or mid-write on a copy keeps the fd
+// open, or the file mapped, until it lets go. Each shard is swept under its own lock, not one lock for the whole sweep (removal only, not a hot path).
+void XStore::EraseOpenFile(const std::string &target_file, std::vector<std::shared_ptr<int>> *erased) {
+    FdShard &shard = fd_shards[std::hash<std::string>{}(target_file) % FD_SHARD_COUNT];
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    EraseOneCollecting(shard, target_file, erased);
+}
+
 void XStore::EraseOpenFilesUnderPrefix(const std::string &db_dir_prefix, std::vector<std::shared_ptr<int>> *erased) {
-    // Same rationale as EraseMappedFilesUnderPrefix -- sweep each shard
-    // under its own lock rather than one lock for the whole sweep.
-    const auto under_prefix = [&db_dir_prefix](const std::string &key) {
-        return key.compare(0, db_dir_prefix.size(), db_dir_prefix) == 0;
-    };
     for (FdShard &shard : fd_shards) {
         std::lock_guard<std::mutex> lock(shard.mutex);
-        TakeEvictedHeld(shard, under_prefix, erased);
-        if (erased != nullptr) {
-            for (size_t i = 0; i < shard.count; ++i) {
-                if (under_prefix(shard.entries[i].key)) {
-                    erased->push_back(shard.entries[i].value);
-                }
-            }
-        }
-        ErasePrefix(shard, db_dir_prefix);
+        ErasePrefixCollecting(shard, db_dir_prefix, erased);
     }
 }
 
-void XStore::EraseMappedFile(const std::string &target_file) {
+void XStore::EraseMappedFile(const std::string &target_file, std::vector<std::shared_ptr<void>> *erased) {
     MmapShard &shard = mmap_shards[std::hash<std::string>{}(target_file) % MMAP_SHARD_COUNT];
     std::lock_guard<std::mutex> lock(shard.mutex);
-
-    // Only drops the cache's reference -- see MmapShard's comment. If a
-    // caller is still mid-read/write on a copy of this mapping's
-    // shared_ptr, munmap() is deferred until that copy is released too.
-    size_t idx = FindIndex(shard, target_file);
-    if (idx == shard.count) {
-        return;
-    }
-    EraseAtIndex(shard, idx);
+    EraseOneCollecting(shard, target_file, erased);
 }
 
 // Test-only public wrapper -- see the declaration comment in XStore.h.
@@ -364,15 +362,10 @@ void XStore::EvictMappedFilesUnderPrefixForTests(const std::string &db_dir_prefi
     EraseMappedFilesUnderPrefix(db_dir_prefix);
 }
 
-void XStore::EraseMappedFilesUnderPrefix(const std::string &db_dir_prefix) {
-    // Prefix sweep doesn't know which shard(s) hold matching files, so it
-    // walks all of them -- locked one shard at a time (not all at once),
-    // so concurrent GetOrMapFile() calls hashing to other shards aren't
-    // blocked for the sweep's duration. Rare/administrative path (DB
-    // removal), not a hot path, so this is fine.
+void XStore::EraseMappedFilesUnderPrefix(const std::string &db_dir_prefix, std::vector<std::shared_ptr<void>> *erased) {
     for (MmapShard &shard : mmap_shards) {
         std::lock_guard<std::mutex> lock(shard.mutex);
-        ErasePrefix(shard, db_dir_prefix);
+        ErasePrefixCollecting(shard, db_dir_prefix, erased);
     }
 }
 

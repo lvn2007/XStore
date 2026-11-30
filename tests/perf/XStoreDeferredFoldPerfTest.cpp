@@ -64,7 +64,7 @@ void RunShape(const std::filesystem::path &dir, int columns, uint64_t rows, cons
     ASSERT_TRUE(zmap.Open((dir / "deferred.zmap").string(), ROW_LENGTH, width));
     ASSERT_TRUE(catidx.Open((dir / "deferred.catidx").string(), ROW_LENGTH, width));
     const auto start = Clock::now();
-    ASSERT_TRUE(XStore::FoldStoredRows(fd, *layout, width, catidx.TrackedColumnCount(), {{0, rows}}, zmap, catidx));
+    ASSERT_TRUE(XStore::FoldStoredRows(fd, data_path, *layout, width, catidx.TrackedColumnCount(), {{0, rows}}, zmap, catidx));
     const double ns = NsPerRow(start, rows);
     close(fd);
     std::cout << "[fold] " << label << " columns=" << columns << " rows=" << rows << " deferred_ns/row=" << ns << "\n";

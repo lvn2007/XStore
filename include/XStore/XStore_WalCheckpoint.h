@@ -165,6 +165,9 @@ public:
     void StopWithoutFinalCycleForTests();
     // Every cycle sleeps `ms` (under the cycle mutex) before it starts; 0 = off. Lets a test hold a cycle in flight.
     void SetCycleDelayMsForTests(unsigned ms) { cycle_delay_ms_.store(ms, std::memory_order_relaxed); }
+    // Runs inside every cycle between its first poison check and its snapshot, on the cycling thread under the cycle mutex ({} clears; never
+    // call this from inside the hook).
+    void SetBeforeSnapshotHookForTests(std::function<void()> hook);
     // Every data-file fdatasync / directory fsync sleeps `ms` right before the syscall, inside the lock that
     // covers it (whichever that is); 0 = off. Lets a test hold one sync in flight and observe what else runs.
     void SetDataSyncDelayMsForTests(unsigned ms) { data_sync_delay_ms_.store(ms, std::memory_order_relaxed); }
@@ -256,6 +259,7 @@ private:
     std::atomic<uint64_t> paced_bytes_{0};
     std::atomic<uint64_t> advances_{0};           // rings advanced, ever (progress detector for back-to-back cycles)
     std::atomic<unsigned> cycle_delay_ms_{0};
+    std::function<void()> before_snapshot_hook_;   // tests only; guarded by cycle_mutex_
     std::atomic<unsigned> data_sync_delay_ms_{0};
     std::atomic<unsigned> dir_sync_delay_ms_{0};
     std::atomic<unsigned> idle_ms_override_{0};

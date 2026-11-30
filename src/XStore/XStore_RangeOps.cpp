@@ -1,6 +1,7 @@
 #include "include/XStore/XStore_ReplyLimit.h"
 #include "include/XStore/XStore_Internal.h"
 #include "include/XStore/XStore_ChunkPool.h"
+#include "include/XStore/XStore_FrozenFile.h"
 #include "include/XStore/XStore_ScanLock.h"
 #include "include/XStore/XStore_WalRing.h"
 #include "include/XStore/XStore_WireEncode.h"
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <fcntl.h>
 #include <filesystem>
+#include <optional>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -302,8 +304,24 @@ XStore_Proto::RangeDelete_REP XStore::RangeDelete(unsigned long long int start_e
         const unsigned long long int range_count = segment_end - iter_epoch + 1;
 
         {
-            // Lock file prior to deleting
-            FileRangeLockGuard guard(target_file_path, offset, cfg_struct.rowlength() * range_count, FileRangeLock::LockType::WRITE);
+            // Lock file prior to deleting. Cold-block compression: the frozen blocks of the range are thawed first and then punched like raw
+            // ones (dropping a wholly covered block without thawing it is Stage 3); the lock is kept only once all of them are raw
+            // (XStore_FrozenFile.h, "writers"). A refused segment fails its rows.
+            std::optional<FileRangeLockGuard> guard;
+            try {
+                if (!xstore::frozen::LockThawedBytes(
+                        target_file_path, fd, offset, offset + cfg_struct.rowlength() * range_count, static_cast<uint16_t>(cfg_struct.rowlength()),
+                        [&] { guard.emplace(target_file_path, offset, cfg_struct.rowlength() * range_count, FileRangeLock::LockType::WRITE); },
+                        [&] { guard.reset(); }, [&] { return !CfgEpochCurrent(db_name, cfg_epoch); })) {
+                    return removed_meanwhile();
+                }
+            } catch (const std::exception &e) {
+                if (failed_count == 0) first_failure = e.what();
+                failed_count += range_count;
+                spdlog::error("[RANGE DELETE] [DB: {}] - {} item(s) in {}.XSTORE not deleted: {}", db_name, range_count, curr_ts.year, e.what());
+                iter_epoch = segment_end + 1;
+                continue;
+            }
 
             // The binding check (see UnaryDelete): after the open and the lock, before the zone map or the punch.
             // Per request: one CfgEpoch load; per year-segment: two more (before the open and here), none per row.

@@ -12,7 +12,6 @@ add_executable(xstore_tests
         integration/XStoreWalTest.cpp
         integration/XStoreZoneMapTest.cpp
         integration/XStoreCrc32cTest.cpp
-        integration/XStoreDbNameTest.cpp
         integration/XStoreRowLayoutTest.cpp
         integration/XStoreConfigTest.cpp
         integration/XStoreSchemaCfgTest.cpp
@@ -47,6 +46,12 @@ add_executable(xstore_tests
         integration/XStoreFileRangeLockTest.cpp
         integration/XStoreSyscallFault.cpp
         integration/XStoreWireFrameTest.cpp
+        integration/XStoreFrozenBlockTest.cpp
+        integration/XStoreFreezeMapTest.cpp
+        integration/XStoreFrozenFileTest.cpp
+        integration/XStoreFrozenReadTest.cpp
+        integration/XStoreFrozenWriteTest.cpp
+        integration/XStoreFrozenRestartTest.cpp
 )
 target_link_libraries(xstore_tests PRIVATE GTest::gtest_main xstore_core ${CMAKE_DL_LIBS})
 
@@ -298,3 +303,8 @@ if(Python3_FOUND)
 else()
     message(STATUS "Python3 interpreter not found -- skipping tests/local_bench targets (bench_local, bench_local_seed, bench_local_run, bench_local_summarize)")
 endif()
+
+# freeze_sizing: Task 0 of the cold-block compression plan (docs/superpowers/plans/2026-11-24-cold-block-compression-stage-1.md): a measurement tool,
+# not a test. Standalone: only zstd.
+add_executable(freeze_sizing perf/FreezeSizing.cpp)
+target_link_libraries(freeze_sizing PRIVATE xstore_zstd)

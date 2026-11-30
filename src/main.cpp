@@ -284,7 +284,7 @@ int main(int argc, char *argv[]) {
     // anyway (InitDB's own once-per-directory guard makes this idempotent).
     // A failed InitDB (e.g. an index file of a year cannot be opened) throws out of the constructor: say why and exit 1
     // instead of std::terminate. _exit, not return: the WAL writer threads are already running (same as the drain
-    // timeout below). No retry: a second XStore() in this process would skip InitDB (initialized_dirs).
+    // timeout below). No retry here: a failed start exits, and the next process runs InitDB from the beginning.
     std::optional<XStore> bootstrap_store;
     try {
         bootstrap_store.emplace();

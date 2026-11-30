@@ -160,6 +160,8 @@ class XStore {
             std::array<Entry, MMAP_SHARD_CAP> entries{};
             size_t count = 0;
             std::mutex mutex;
+            // As FdShard::evicted_held: mappings the LRU evicted while a request still held them. A removal waits for these too.
+            std::vector<std::pair<std::string, std::weak_ptr<MappedFile>>> evicted_held;
         };
         static std::array<MmapShard, MMAP_SHARD_COUNT> mmap_shards;
 
@@ -449,6 +451,8 @@ class XStore {
         // timed out) and failed a whole sub-batch as "overloaded". Process-wide.
         // Appended to a SYNC insert's error status when the WAL ring stayed full (see EnqueueWalRecord's `overloaded`).
         static constexpr const char *kWalOverloadedText = "server overloaded (WAL ring full), retry later";
+        // An insert's error status for a year a removal left blocked (xstore::frozen::YearBlocked).
+        static constexpr const char *kYearBlockedText = "blocked until a server restart (its removal could not finish cleanly)";
         static std::atomic<uint64_t> wal_ring_stalls;
         // Records the WAL writer processed, by route (spec §3.3): applied + synced inline with no ring
         // record (wal_direct_records) vs appended to a ring (wal_ring_records). wal_direct_records counts
@@ -540,6 +544,10 @@ class XStore {
 
         // REMOVE DB FILES -- Removing file(s) based on name in a certain DB
         [[nodiscard]] XStore_Proto::RemoveDBFiles_REP RemoveDBFiles(XStore_Proto::RemoveDBFiles_REQ *proto_from_client, std::string_view db_name);
+
+        // FREEZE / THAW (cold-block compression, XStore_FreezeAdmin.cpp): every freezable block of the DB's year files, or of `year` (0 = every
+        // year); `max_blocks` bounds the blocks changed by one call (0 = no limit).
+        [[nodiscard]] XStore_Proto::Freeze_REP FreezeDatabase(std::string_view db_name, uint32_t year, bool thaw, uint32_t max_blocks);
 
         // UNARY INSERT
         void UnaryInsert(unsigned long long int epoch_time, const XStore_Proto::RowData &data, std::string_view db_name, XStore_Proto::UnaryInsert_REP *return_data,
@@ -841,8 +849,10 @@ class XStore {
         // first byte is 0 (never written or deleted, or an empty RowData) is skipped, as every scan does. One
         // UpdateRows per index per slice of at most 1 MiB. The caller holds a range lock over the runs (READ for a
         // pass, the writer's own WRITE lock inline). `catidx_column_limit` is the catidx width the caller read (values
-        // in later columns are not folded). false = a pread failed; nothing of that slice was folded.
-        static bool FoldStoredRows(int data_fd, const xstore::layout::RowLayout &layout, uint32_t tracked_column_count, uint32_t catidx_column_limit,
+        // in later columns are not folded). false = a pread failed; nothing of that slice was folded. `data_path` is the
+        // file's CachedYearFilePath string: the rows are read frozen-aware (xstore::frozen::Pread, its map looked up under
+        // the caller's lock).
+        static bool FoldStoredRows(int data_fd, const std::string &data_path, const xstore::layout::RowLayout &layout, uint32_t tracked_column_count, uint32_t catidx_column_limit,
                                    const std::vector<xstore::IndexRun> &runs, ZoneMapFile &zmap, CatIdxFile &catidx);
 
         // Select kernel: tracks the single winning row under comparator Cmp(candidate, currentBest).
@@ -1248,6 +1258,10 @@ class XStore {
         // live mapping in this process, so page-cache-only eviction alone
         // leaves a previously-touched file fully resident.
         void EvictMappedFilesUnderPrefixForTests(const std::string &db_dir_prefix);
+        // Test-only: GetOrMapFile, so a test can push another mapping out of the cache by LRU eviction.
+        void MapFileForTests(const std::string &target_file, size_t row_length, unsigned long long total_rows) {
+            (void)GetOrMapFile(target_file, row_length, total_rows);
+        }
 
         // Spawns the CatIdx bitmap build background thread (Task 9): once a
         // year file goes cold (year < current calendar year), scans it once
@@ -1676,7 +1690,7 @@ class XStore {
         enum class BgEnter { kGo, kRemoving, kCancelled };
         static BgEnter EnterBackgroundYear(const std::string &year_key);
         static void LeaveBackgroundYear();
-        // Indexer passes (any number at once) take part in the same handshake: a pass holds its year key here while it
+        // Indexer passes (any number at once) and the freeze command (per block) take part in the same handshake: a pass holds its year key here while it
         // runs and never starts on a key a removal scope covers; a removal waits (same bound) until no held key is
         // covered. No cancel: a pass is a few 1 MiB chunks. bg_removing_count_ mirrors bg_removing_scopes_.size() so
         // Indexer::Enqueue takes bg_mutex_ only while some removal runs.
@@ -1691,8 +1705,8 @@ class XStore {
         // scope also refuses every cold open of a covered zone-map/catidx key (RemovalCovers, checked by
         // GetOrOpen*Locked on a registry miss only: a hit costs nothing). The removal retires the entries right after
         // Stop, so from then on no request gets an index object for the files being removed. Before Resume it waits
-        // (WaitForRemovedFilesReleased, bounded by BACKGROUND_REMOVE_WAIT_MS) until no request holds a data-file fd it
-        // erased from the cache (or one the LRU evicted earlier that a request still holds: FdShard::evicted_held) and
+        // (WaitForRemovedFilesReleased, bounded by BACKGROUND_REMOVE_WAIT_MS) until no request holds a data-file fd or mapping it
+        // erased from the cache (or one the LRU evicted earlier that a request still holds: FdShard / MmapShard::evicted_held) and
         // no retired index object is pinned: a request that took the old data fd then
         // cannot reach the index lookup after Resume (it would get a fresh index for its write into the deleted
         // file), and nothing still writes into an index file the removal empties or leaves on disk.
@@ -1709,7 +1723,9 @@ class XStore {
         // background thread starts a rebuild, and it no longer enters a covered year).
         [[nodiscard]] static bool RemovalScopeHasRebuildingIndex(const std::string &scope);
         [[nodiscard]] static bool RetiredIndexesReleased();
-        static void WaitForRemovedFilesReleased(const std::string &scope, std::vector<std::shared_ptr<int>> &fds);
+        // False: a request still held one of the erased data-file fds or mappings when the wait gave up. Clears both.
+        [[nodiscard]] static bool WaitForRemovedFilesReleased(const std::string &scope, std::vector<std::shared_ptr<int>> &fds,
+                                                              std::vector<std::shared_ptr<void>> &mappings);
 
         // Bodies of GetOrOpenZoneMap/GetOrOpenCatIdx and the Pin* calls; the caller holds the registry mutex.
         static ZoneMapFile& GetOrOpenZoneMapLocked(std::string_view db_base_path, unsigned short year, uint16_t row_length,
@@ -1785,7 +1801,7 @@ class XStore {
         // the cfg epoch and record it in erased_epoch (records built from the erased cfg are dropped at apply). The file
         // goes under the lock: a column-count grower rewrites the .CFG under the same lock (temp file + fsync + rename),
         // so it can no longer put the old .CFG back after its removal for a cache miss to load with a current epoch.
-        void EraseCfg(const std::string &db_name, const std::string &cfg_path);
+        [[nodiscard]] bool EraseCfg(const std::string &db_name, const std::string &cfg_path);
 
         // Fetch targetFile's cached read-only mapping, creating (and
         // ftruncate'ing to totalRows*rowLength if new) the file and mapping it
@@ -1799,12 +1815,13 @@ class XStore {
 
         // munmap + drop targetFile's cached mapping, if present. Used before a
         // file is deleted out from under the cache (RemoveDBFiles).
-        void EraseMappedFile(const std::string &target_file);
+        // As EraseOpenFile: the erased mappings, and evicted ones a request still holds, go to `erased`.
+        void EraseMappedFile(const std::string &target_file, std::vector<std::shared_ptr<void>> *erased = nullptr);
 
         // munmap + drop every cached mapping whose path falls under dbDirPrefix.
         // Used before a DB directory is deleted out from under the cache
         // (RemoveDB), since a single RemoveDB can span many cached year files.
-        void EraseMappedFilesUnderPrefix(const std::string &db_dir_prefix);
+        void EraseMappedFilesUnderPrefix(const std::string &db_dir_prefix, std::vector<std::shared_ptr<void>> *erased = nullptr);
 
         // Starts every shard's dedicated writer thread. Called exactly once
         // per process via a std::call_once in XStore::XStore() -- static
@@ -2030,12 +2047,13 @@ class XStore {
             bool zmap_written = true;
             bool catidx_written = true;
         };
-        // Reads rows [chunk_begin, chunk_end) of an open year file (hole-skipping) and folds them into zmap and/or
+        // Reads rows [chunk_begin, chunk_end) of an open year file (hole-skipping; frozen blocks decoded, `data_path` = its
+        // CachedYearFilePath, the freeze-map key) and folds them into zmap and/or
         // catidx (nullptr = skip that index) through RebuildFoldRows. If a row cannot be read nothing is folded and
         // scan_complete is false, so a retry of the chunk cannot fold a row twice. Takes no lock: at startup nothing
         // else runs; a live builder (stage 2b) must hold the data-file READ range lock (key: CachedYearFilePath) over
         // [chunk_begin, chunk_end) around this call and both AdvanceFrontier calls.
-        FoldResult FoldChunk(int data_fd, uint64_t chunk_begin, uint64_t chunk_end, uint16_t row_length,
+        FoldResult FoldChunk(int data_fd, const std::string &data_path, uint64_t chunk_begin, uint64_t chunk_end, uint16_t row_length,
                              uint32_t tracked_column_count, ZoneMapFile *zmap, CatIdxFile *catidx, RebuildScratch &scratch);
         // Appends one row's zone-map observations and catidx values to the batches (either may be nullptr), read through
         // scratch.layout with the same RowLayout calls as the insert path (WalRecord::ObserveLastRow).
@@ -2139,7 +2157,7 @@ class XStore {
         static int OpenDataFile(const std::string &target_file);
 
         // Whether a client's string can be one component of a path under the data store. Anything else could name the store itself or a directory
-        // outside it, or the same files under a second spelling, which would miss the range locks and caches keyed by the first.
+        // outside it, or the same files under a second spelling, which would miss every freeze map and range lock keyed by the first.
     public:
         [[nodiscard]] static bool ValidPathComponent(std::string_view name) {
             return !name.empty() && name != "." && name != ".." && name.find_first_of(std::string_view("/\0", 2)) == std::string_view::npos;

@@ -5,6 +5,7 @@
 #include "include/DataStructs/FileRangeLock.h"
 #include "include/DataStructs/TimeStruct.h"
 #include "include/XStore/XStore_RowScan.h"
+#include "include/XStore/XStore_FrozenFile.h"
 #include "include/XStore/XStore_WireEncode.h"
 #include "include/XStore/XStore_WalRing.h"
 #include "include/XStore/XStore_WalCheckpoint.h"
@@ -180,8 +181,9 @@ XStore::XStore() {
     std::call_once(wal_writers_once, &XStore::StartWalWriters, data_store_dir);
 
     if (new_dir) {
-        initialized_dirs.insert(data_store_dir);
         InitDB();
+        // Only now: a start-up that threw (recovery, replay or a rebuild) is run again by the next construction, which waits on init_mutex until here.
+        initialized_dirs.insert(data_store_dir);
         // After InitDB: its WAL replay and index rebuilds apply synchronously, with no pool (spec section 6). A pool
         // already running (tests) is left as it is; with no backlog configured nothing starts.
         const xstore::IndexerConfig indexer_config = xstore::IndexerConfigFromEnv();
@@ -309,18 +311,24 @@ std::shared_ptr<const xstore::layout::RowLayout> XStore::LayoutOfDbDir(const std
     return GetOrLoadCfg(db_name, db_base_path, cfg, &layout) ? layout : nullptr;
 }
 
-void XStore::EraseCfg(const std::string &db_name, const std::string &cfg_path) {
+bool XStore::EraseCfg(const std::string &db_name, const std::string &cfg_path) {
     CfgShard &shard = cfg_shards[std::hash<std::string>{}(db_name) % CFG_SHARD_COUNT];
     std::unique_lock write_lock(shard.mutex);
     std::error_code remove_ec;
     std::filesystem::remove(cfg_path, remove_ec);
-    if (remove_ec) spdlog::warn("[REMOVE DB] [DB: {}] - could not delete {}: {}", db_name, cfg_path, remove_ec.message());
+    if (remove_ec) {
+        spdlog::warn("[REMOVE DB] [DB: {}] - could not delete {}: {}", db_name, cfg_path, remove_ec.message());
+        // Still there (or that cannot be told): the DB stays as it was, cached entry and epoch included.
+        std::error_code exists_ec;
+        if (std::filesystem::exists(cfg_path, exists_ec) || exists_ec) return false;
+    }
     shard.map.erase(db_name);
     shard.layouts.erase(db_name);
     // After the erase, under the lock. A request that read the erased entry loaded its epoch before that read, so
     // below this value: it is dropped. One that loaded its epoch after this bump reads the state after the erase (no
     // entry, or a re-created DB's): it is kept. Removals of other names never touch this name's entry.
     shard.erased_epoch[db_name] = cfg_epoch_counter.value.fetch_add(1, std::memory_order_acq_rel) + 1;
+    return true;
 }
 
 bool XStore::CfgEpochCurrent(const std::string &db_name, uint32_t record_epoch) {
@@ -875,6 +883,14 @@ int XStore::OpenDataFile(const std::string &target_file) {
                            target_file.compare(target_file.size() - kSuffix.size(), kSuffix.size(), kSuffix) == 0;
     const std::string year_key = year_file ? target_file.substr(0, target_file.size() - kSuffix.size()) : target_file;
     std::lock_guard<std::mutex> lock(bg_mutex_);
+    // Cold-block compression: while a map with images (or a failed one) is still registered for the path, a removal of it did not finish -- a request
+    // still reads the removed file, or its freeze files could not be deleted. A file created now would be read and written through that map, or have
+    // the old journal redone into it at the next start. Under bg_mutex_ (the freeze registry never takes it): a removal keeps its maps before it
+    // releases its scope, so one that ran since the open above is seen here.
+    if (const auto map = xstore::frozen::MapFor(target_file); map && (map->failed() || map->FrozenCount() != 0)) {
+        errno = EIO;
+        return -1;
+    }
     for (const std::string &scope : bg_removing_scopes_) {
         if (ScopeCovers(scope, year_key)) {
             errno = ENOENT;
@@ -911,15 +927,14 @@ bool XStore::RetiredIndexesReleased() {
 
 // Waits for every retired object (not only this scope's: they carry no key), so another removal's long-held pin can
 // stretch this wait up to the bound.
-void XStore::WaitForRemovedFilesReleased(const std::string &scope, std::vector<std::shared_ptr<int>> &fds) {
-    const auto released = [&fds] {
-        for (const std::shared_ptr<int> &fd : fds) {
-            if (fd.use_count() > 1) return false; // a request still holds the erased fd (ours is the other reference)
-        }
-        return RetiredIndexesReleased();
+bool XStore::WaitForRemovedFilesReleased(const std::string &scope, std::vector<std::shared_ptr<int>> &fds,
+                                         std::vector<std::shared_ptr<void>> &mappings) {
+    const auto data_released = [&fds, &mappings] {
+        const auto sole = [](const auto &handle) { return handle.use_count() <= 1; };   // else a request still holds it (ours is the other reference)
+        return std::all_of(fds.begin(), fds.end(), sole) && std::all_of(mappings.begin(), mappings.end(), sole);
     };
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(XStoreTunables::BACKGROUND_REMOVE_WAIT_MS);
-    while (!released()) {
+    while (!(data_released() && RetiredIndexesReleased())) {
         if (std::chrono::steady_clock::now() >= deadline) {
             spdlog::error("[REMOVE] [{}] - Requests still held the removed files after {} ms; finishing the removal anyway",
                           scope, XStoreTunables::BACKGROUND_REMOVE_WAIT_MS);
@@ -927,10 +942,13 @@ void XStore::WaitForRemovedFilesReleased(const std::string &scope, std::vector<s
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    const bool released = data_released();
     // use_count() is a relaxed load: pairs with the holders' releasing decrement, so their registry lookups (done
-    // before they let the fd go) happen before the caller's ResumeBackgroundWork.
+    // before they let the fd or mapping go) happen before the caller forgets the freeze maps and calls ResumeBackgroundWork.
     std::atomic_thread_fence(std::memory_order_acquire);
     fds.clear();
+    mappings.clear();
+    return released;
 }
 
 void XStore::LeaveBackgroundYear() {
@@ -1154,6 +1172,23 @@ XStore_Proto::CreateDB_REP XStore::CreateDB(std::string_view db_name_view, XStor
 }
 
 namespace {
+// One removal at a time, RemoveDB and RemoveDBFiles alike: a removal drops the fds and mappings it waits for from the caches, so a second one running
+// beside it would find nothing held and forget freeze maps a request still reads through. Held across the whole request; nothing a removal waits for
+// takes it, and every wait on a request is bounded.
+// ponytail: one process-wide mutex, removals are rare; per-database mutexes if they ever are not.
+std::mutex removal_mutex;
+
+// Armed while a removal has data files going. If it unwinds (a failed allocation) the freeze maps under `prefix` are kept as for a removal that gave up
+// on a request: the caches may already have forgotten handles that requests still hold, so neither a retry nor anything else could tell. The
+// destructor neither throws nor allocates; `prefix` is built by the caller beforehand.
+struct KeepMapsOnUnwind {
+    const std::string &prefix;
+    bool armed = true;
+    ~KeepMapsOnUnwind() {
+        if (armed) xstore::frozen::FreezeRegistry::Instance().KeepPrefix(prefix);
+    }
+};
+
 // Runs one synchronous checkpoint cycle around a removal (see RemoveDB): before the files go, and again after the WAL
 // writers drained (DrainWalWriters). A failed or refused cycle (poisoned checkpointer, sync error) must not hang or
 // block the removal: warn and proceed.
@@ -1167,6 +1202,7 @@ void CheckpointBeforeRemoval(const std::string &db_name) {
 }  // namespace
 
 XStore_Proto::RemoveDB_REP XStore::RemoveDB(std::string_view db_name_view) {
+    const std::lock_guard<std::mutex> one_removal(removal_mutex);
     // Protobuf obj to be returned
     std::string remove_status;
     XStore_Proto::RemoveDB_REP to_return;
@@ -1218,30 +1254,57 @@ XStore_Proto::RemoveDB_REP XStore::RemoveDB(std::string_view db_name_view) {
     // and the retire in which a request can still hit an old entry; the .CFG is gone first, so only a request already
     // past it can, and the DB it writes into is the one being removed.
     const bool retire_late = RemovalScopeHasRebuildingIndex(bg_scope);
-    if (!retire_late) RetireIndexesUnderPrefix(bg_scope);
 
     // New requests stop at the door ("DB does not exist"): the .CFG and its cached copy go together under the cfg lock,
-    // so neither a cache miss nor a column-count grower can bring it back.
+    // so neither a cache miss nor a column-count grower can bring it back. A .CFG that cannot be deleted ends the
+    // removal here, before anything that cannot be taken back (the DB would stay visible with retired indexes and freeze
+    // maps); a cancelled widen keeps its request and runs again.
+    if (!EraseCfg(db_name, JoinPath(db_loc, db_name + ".CFG"))) {
+        remove_status = fmt::format("[REMOVE DB] [DB: {}] - Unable to delete {}.CFG (see the server log); nothing was removed",
+                                    db_name, db_name);
+        SetTaggedStatus(to_return.mutable_removestatus(), "[ERROR] ", remove_status);
+        spdlog::error(remove_status);
+        return to_return;
+    }
+    if (!retire_late) RetireIndexesUnderPrefix(bg_scope);
     std::error_code remove_ec;
-    EraseCfg(db_name, JoinPath(db_loc, db_name + ".CFG"));
 
     // A data file is no longer created while the scope is registered (OpenDataFile), but an index cold open that passed
     // its RemovalCovers check just before the scope was registered can still create its file while remove_all walks
     // the directory, and remove_all then fails on the non-empty directory. Once such requests have let go (the wait
     // below), one retry removes what they created.
+    // Cold-block compression: the DB's freeze maps are retired before a file goes, each after the operation in progress on it -- a thaw or a freeze
+    // never has the directory pulled from under it (which would fail-stop it and poison the checkpointer), and none starts; a writer that finds its map
+    // retired takes its "DB removed" exit (its cfg epoch is stale). The maps stay registered: readers still need to know which bytes are images.
+    xstore::frozen::FreezeRegistry::Instance().RetirePrefix(bg_scope);
     std::vector<std::shared_ptr<int>> old_fds;
+    std::vector<std::shared_ptr<void>> old_mappings;
+    bool released = true;   // no request holds a removed data file any more
+    KeepMapsOnUnwind keep_maps{bg_scope};   // after `resume`: the maps are kept before the scope is released
     for (int attempt = 0; attempt < 2; ++attempt) {
         std::filesystem::remove_all(db_loc, remove_ec);
         if (retire_late && !remove_ec) RetireIndexesUnderPrefix(bg_scope);
         // Drop & unmap any cached read mappings under this DB -- otherwise a
         // future query (via GetOrMapFile) could keep reading an orphaned,
         // unlinked mapping instead of a freshly-recreated DB with the same name.
-        EraseMappedFilesUnderPrefix(bg_scope);
+        EraseMappedFilesUnderPrefix(bg_scope, &old_mappings);
         // Same reasoning for UnaryInsert's cached fds (see GetOrOpenFile).
         EraseOpenFilesUnderPrefix(bg_scope, &old_fds);
-        WaitForRemovedFilesReleased(bg_scope, old_fds);
+        xstore::frozen::Reached(xstore::frozen::Step::kRemovalUnlinked);
+        released = WaitForRemovedFilesReleased(bg_scope, old_fds, old_mappings) && released;
         if (!remove_ec) break;
     }
+    // The freeze maps are forgotten only now, with the files gone and let go of (dropped earlier, a reader still holding an old file would find no map
+    // and take images for rows), and before the scope is released, so a DB re-created under the name never meets them. A request that outlasted the
+    // wait keeps the maps with images for the rest of the process (no later removal forgets them): a year of them cannot be created again until a
+    // restart (OpenDataFile), and inserts into it are refused. A removal that failed with the files let go of leaves them all for its retry.
+    if (!remove_ec || !released) {
+        if (xstore::frozen::FreezeRegistry::Instance().DropPrefix(bg_scope, /*keep_frozen=*/!released) != 0 && !released) {
+            spdlog::error("[REMOVE DB] [DB: {}] - A request still reads the removed files: their freeze maps are kept, and a year with frozen blocks "
+                          "cannot be created again until a restart", db_name);
+        }
+    }
+    keep_maps.armed = false;
     // A pending widen of the removed DB is dropped (a DB re-created under the name records its own growth).
     DropLiveWidenRequest(db_loc);
 
@@ -1267,6 +1330,7 @@ XStore_Proto::RemoveDB_REP XStore::RemoveDB(std::string_view db_name_view) {
 }
 
 XStore_Proto::RemoveDBFiles_REP XStore::RemoveDBFiles(XStore_Proto::RemoveDBFiles_REQ *proto_from_client, std::string_view db_name_view) {
+    const std::lock_guard<std::mutex> one_removal(removal_mutex);
     // Protobuf obj to be returned
     std::string remove_status;
     XStore_Proto::RemoveDBFiles_REP to_return;
@@ -1296,13 +1360,14 @@ XStore_Proto::RemoveDBFiles_REP XStore::RemoveDBFiles(XStore_Proto::RemoveDBFile
     // be removed is truncated to 0 bytes instead, still reported as an [ERROR]: an empty index file opens as a fresh
     // index, so a year re-created later does not trust the deleted rows' stats.
     std::vector<std::shared_ptr<int>> old_fds;
+    std::vector<std::shared_ptr<void>> old_mappings;
     auto remove_one = [&](const std::string &file_name, bool report_missing, bool empty_if_stuck) {
         const std::filesystem::path target_path = JoinPath(db_loc, file_name);
         std::error_code ec;
         if (std::filesystem::remove(target_path, ec)) {
             // Drop this file's cached read mapping, if any -- same
             // reasoning as RemoveDB, scoped to a single file.
-            EraseMappedFile(target_path.string());
+            EraseMappedFile(target_path.string(), &old_mappings);
             EraseOpenFile(target_path.string(), &old_fds);
             std::string info_msg = fmt::format("[REMOVE DB FILES] [DB: {}] - Removed {}", db_name, file_name);
             SetTaggedStatus(to_return.add_removestatus(), "[INFO] ", info_msg);
@@ -1331,8 +1396,7 @@ XStore_Proto::RemoveDBFiles_REP XStore::RemoveDBFiles(XStore_Proto::RemoveDBFile
         // filename is client-controlled and must name a single entry directly
         // inside this DB's directory -- reject anything with a path separator
         // (e.g. "../other.CFG") so a crafted request can't escape DbLoc and
-        // delete arbitrary files elsewhere on disk.
-        // A NUL would end the path early, past the name checks below.
+        // delete arbitrary files elsewhere on disk. A NUL would end the path early, past the name checks below.
         if (!ValidPathComponent(file_name)) {
             std::string err_msg = fmt::format("[REMOVE DB FILES] [DB: {}] - Invalid file name {}", db_name, file_name);
             SetTaggedStatus(to_return.add_removestatus(), "[WARNING] ", err_msg);
@@ -1359,20 +1423,25 @@ XStore_Proto::RemoveDBFiles_REP XStore::RemoveDBFiles(XStore_Proto::RemoveDBFile
             spdlog::warn(warn_msg);
             continue;
         }
+        // A freeze file alone is refused: without the .fjr an interrupted freeze or thaw cannot be redone, and without the .frz and the marker a frozen
+        // block's compressed bytes would be read as rows.
+        if (ends_with(".frz") || ends_with(".fjr") || ends_with(".frz.tmp") || file_name == "frozen.marker") {
+            std::string warn_msg = fmt::format("[REMOVE DB FILES] [DB: {}] - {} is a freeze file and cannot be removed on its own; remove the year's "
+                                               ".XSTORE file (or the DB) instead", db_name, file_name);
+            SetTaggedStatus(to_return.add_removestatus(), "[WARNING] ", warn_msg);
+            spdlog::warn(warn_msg);
+            continue;
+        }
 
         // "<year>.XSTORE" (canonical decimal year): its index files go too, then that one (db, year) registry key is
         // retired. The other years' files stay on disk, so their entries must stay the live ones (a retired entry
         // plus a cold-opened one on the same file would overwrite each other's blocks). Other names retire nothing.
         std::optional<unsigned short> year;
         if (ends_with(".XSTORE")) {
-            const std::string stem = file_name.substr(0, file_name.size() - std::string_view(".XSTORE").size());
-            if (!stem.empty() && stem.size() <= 5 && !(stem.size() > 1 && stem.front() == '0') &&
-                std::all_of(stem.begin(), stem.end(), [](char c) { return c >= '0' && c <= '9'; }) &&
-                std::stoul(stem) <= std::numeric_limits<unsigned short>::max()) {
-                year = static_cast<unsigned short>(std::stoul(stem));
-            }
+            year = xstore::frozen::YearOfStem(std::string_view(file_name).substr(0, file_name.size() - std::string_view(".XSTORE").size()));
         }
         old_fds.clear();
+        old_mappings.clear();
         if (!year.has_value()) {
             remove_one(file_name, /*report_missing=*/true, /*empty_if_stuck=*/false);
             continue;
@@ -1404,12 +1473,33 @@ XStore_Proto::RemoveDBFiles_REP XStore::RemoveDBFiles(XStore_Proto::RemoveDBFile
         // The data file still exists when its removal failed: then its index files stay as they are (a fresh, empty
         // index next to rows that are still there would answer "no rows here" wrongly); after the wait nothing holds
         // the retired objects, so the next cold open is the only object on those files.
+        const std::string &year_file = CachedYearFilePath(db_loc, *year);   // before the unlink: the guard allocates nothing
+        KeepMapsOnUnwind keep_maps{year_file};
         const bool data_removed = remove_one(file_name, /*report_missing=*/true, /*empty_if_stuck=*/false);
+        keep_maps.armed = data_removed;
+        if (data_removed) xstore::frozen::Reached(xstore::frozen::Step::kRemovalUnlinked);
         if (retire_late && data_removed) RetireYearIndexes(db_loc, *year, /*forget_pending=*/true);
         if (!retire_late && data_removed) ForgetYearPending(db_loc, *year);
         // Also before the sidecars go: a retired object still pinned would write into an index file this empties.
-        WaitForRemovedFilesReleased(bg_scope, old_fds);
+        const bool released = WaitForRemovedFilesReleased(bg_scope, old_fds, old_mappings);
         if (data_removed) {
+            // The year's freeze state, after the unlink and inside the scope (as in RemoveDB): its map retired (after the operation in progress on it),
+            // its journal and .frz deleted durably, and only then the map forgotten, so a year created again under the name meets none of them. The map
+            // stays registered when a file could not be deleted (failed), or a request still reads the removed year (as in RemoveDB). frozen.marker
+            // stays (other years).
+            auto &registry = xstore::frozen::FreezeRegistry::Instance();
+            registry.RetirePrefix(year_file);
+            const bool freeze_files_removed = xstore::frozen::RemoveYearFreezeFiles(year_file);
+            if ((freeze_files_removed || !released) && registry.DropPrefix(year_file, /*keep_frozen=*/!released) != 0 && !released) {
+                spdlog::error("[REMOVE DB FILES] [DB: {}] - A request still reads the removed {}: its freeze map is kept", db_name, file_name);
+            }
+            keep_maps.armed = false;
+            if (!freeze_files_removed) {
+                std::string err_msg = fmt::format("[REMOVE DB FILES] [DB: {}] - Unable to remove the freeze files of {}; writes to that year are "
+                                                  "refused until a restart (see the server log)", db_name, file_name);
+                SetTaggedStatus(to_return.add_removestatus(), "[ERROR] ", err_msg);
+                spdlog::error(err_msg);
+            }
             remove_one(std::to_string(*year) + ".zmap", /*report_missing=*/false, /*empty_if_stuck=*/true);
             remove_one(std::to_string(*year) + ".catidx", /*report_missing=*/false, /*empty_if_stuck=*/true);
             // Every batch a writer had in flight finishes while the scope is still registered, so the records in it are
@@ -1434,6 +1524,26 @@ XStore_Proto::RemoveDBFiles_REP XStore::RemoveDBFiles(XStore_Proto::RemoveDBFile
 }
 
 void XStore::InitDB() {
+    // FIRST, for every database (plan amendments F10, F11): each year with frozen blocks gets its freeze map loaded and its interrupted freeze or thaw
+    // redone, or is failed (writers refused, checkpointer poisoned). Before ReplayWal, which writes rows -- one written without its block's map would
+    // land raw inside a compressed image -- and before every index rebuild, which reads them. Row lengths come from the .CFG on disk, as replay's do.
+    // A database with nothing ever frozen costs one directory listing.
+    for (const auto &entry : std::filesystem::directory_iterator(data_store_dir)) {
+        const std::string db_name = entry.path().filename().string();
+        if (db_name == XStoreTunables::WAL_DIR_NAME || !entry.is_directory()) continue;
+        const std::string db_base_path = DbBasePath(db_name);
+        const std::string cfg_path = JoinPath(db_base_path, db_name + ".CFG");
+        XStore_Proto::ConfigStruct cfg;
+        const bool loaded = xstore::config::Load(cfg_path, &cfg) == xstore::config::LoadStatus::kOk && cfg.rowlength() > 0 &&
+                            cfg.rowlength() <= std::numeric_limits<uint16_t>::max();
+        std::error_code ec;
+        const bool config_missing = !loaded && std::filesystem::status(cfg_path, ec).type() == std::filesystem::file_type::not_found;
+        const size_t opened = xstore::frozen::OpenDatabaseDir(
+            db_base_path, loaded ? static_cast<uint16_t>(cfg.rowlength()) : 0,
+            [&](unsigned short year) { return CachedYearFilePath(db_base_path, year); }, config_missing);
+        if (opened != 0) spdlog::info("[INIT DB] [DB: {}] - Opened the freeze state of {} year file(s)", db_name, opened);
+    }
+
     // Replay any WAL records left over from an unclean shutdown before
     // this DB's data files are trusted -- see ReplayWal for why this is
     // safe to run unconditionally (idempotent re-apply, and a no-op when
@@ -1930,7 +2040,7 @@ void XStore::RunRebuildGroup(YearRebuild &y, size_t g, uint16_t row_length, uint
         catidx_ok = catidx_ok && y.catidx_written.load(std::memory_order_relaxed);
         if ((!zmap_ok && !catidx_ok) || y.scan_failed.load(std::memory_order_relaxed)) return;
         const uint64_t end = std::min(group_end, begin + y.chunk_rows);
-        const FoldResult result = FoldChunk(data.fd, begin, end, row_length, tracked_column_count,
+        const FoldResult result = FoldChunk(data.fd, y.data_path, begin, end, row_length, tracked_column_count,
                                             zmap_ok ? y.zmap.get() : nullptr, catidx_ok ? y.catidx.get() : nullptr,
                                             scratch);
         if (!result.scan_complete) {
@@ -2125,7 +2235,7 @@ void XStore::RebuildYearIndexes(const std::string &db_base_path, unsigned short 
     if (failures.front()) std::rethrow_exception(failures.front());
 }
 
-XStore::FoldResult XStore::FoldChunk(int data_fd, uint64_t chunk_begin, uint64_t chunk_end, uint16_t row_length,
+XStore::FoldResult XStore::FoldChunk(int data_fd, const std::string &data_path, uint64_t chunk_begin, uint64_t chunk_end, uint16_t row_length,
                                      uint32_t tracked_column_count, ZoneMapFile *zmap, CatIdxFile *catidx,
                                      RebuildScratch &scratch) {
     FoldResult result;
@@ -2134,7 +2244,8 @@ XStore::FoldResult XStore::FoldChunk(int data_fd, uint64_t chunk_begin, uint64_t
     scratch.catidx.Clear();
     ZoneMapFoldBatch *zmap_batch = zmap != nullptr ? &scratch.zmap : nullptr;
     CatIdxFoldBatch *catidx_batch = catidx != nullptr ? &scratch.catidx : nullptr;
-    result.scan_complete = ForEachDataRow(data_fd, chunk_end, row_length, [&](uint64_t row_index, const char *row) {
+    // Frozen-aware: the map is looked up once, under the caller's READ lock over the chunk (the start-up rebuild runs before any request).
+    result.scan_complete = xstore::frozen::ForEachDataRowFrozen(data_path, data_fd, chunk_end, row_length, [&](uint64_t row_index, const char *row) {
         if (row[0] == 0) return; // never-written sparse hole -- same fast skip ProcessFileRangeAccumulate uses
         AppendRebuildObservations(row_index, row, tracked_column_count, zmap_batch, catidx_batch, scratch);
     }, chunk_begin, &scratch.scan_buffer);
@@ -2416,6 +2527,21 @@ XStore::LiveWidenResult XStore::LiveWidenOneYear(const std::string &db_base_path
                                 first_data_row = std::max(pos, static_cast<uint64_t>(data_off) / row_len);
                                 hole_only = first_data_row >= lock_end;
                             }
+                            // Cold-block compression (plan amendments D2, F4): a frozen block's punched tail reads as a hole to SEEK_DATA,
+                            // but its rows are in the image at the block's start. Looked up under this lock (a freeze or thaw takes the
+                            // block's WRITE lock).
+                            if (const std::shared_ptr<xstore::frozen::FreezeMap> frozen = xstore::frozen::MapFor(data_path)) {
+                                if (frozen->failed()) {
+                                    spdlog::error("[LIVE WIDEN] [{}] - The year file is failed (cold-block compression); the index stays "
+                                                  "in rebuild until the next start", data_path);
+                                    return fail();
+                                }
+                                if (frozen->AnyFrozenInRows(pos, lock_end)) {
+                                    first_data_row = pos;
+                                    hole_only = false;
+                                    tail_empty = false;
+                                }
+                            }
                             uint64_t new_pos = lock_end;
                             // A file whose write failed (in any worker) stops here, behind its frontier; the other one
                             // carries on.
@@ -2423,7 +2549,7 @@ XStore::LiveWidenResult XStore::LiveWidenOneYear(const std::string &db_base_path
                             bool c = catidx_ok.load(std::memory_order_relaxed);
                             if (!hole_only) {
                                 new_pos = std::min(lock_end, first_data_row + data_rows);
-                                const FoldResult result = FoldChunk(data.fd, pos, new_pos, row_length, tracked_column_count,
+                                const FoldResult result = FoldChunk(data.fd, data_path, pos, new_pos, row_length, tracked_column_count,
                                                                     z ? zmap.get() : nullptr, c ? catidx.get() : nullptr,
                                                                     scratch);
                                 if (!result.scan_complete) { // nothing of this chunk was folded: F stays below it

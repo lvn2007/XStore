@@ -9,12 +9,17 @@
 #include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <memory>
+#include <exception>
+#include <filesystem>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "include/DataStructs/FileRangeLock.h"
+#include "include/XStore/XStore_FrozenFile.h"
 #include "include/XStore/XStore_PreadPool.h"
 #include "include/XStore/XStore_Tunables.h"
 #include "include/XStore/XStore_ZoneMap.h"
@@ -136,6 +141,7 @@ inline std::function<void(uint64_t)> ChunkHook() {
 // chunk's lock is released: the place to send output the chunk produced (a slow client must not hold a lock).
 // first_row_in_year places the chunk boundaries on multiples of the chunk's rows, which are whole zone-map blocks, so a
 // block-pruning kernel still sees whole blocks.
+// rows_base is valid only during the body call (a chunk that overlaps a frozen block is a decoded copy, reused by the next chunk).
 template <typename Body, typename After>
 void ScanUnderReadLock(const std::string &file_path, void *mapped_base, unsigned long long first_offset,
                        unsigned long long region_length, uint16_t row_length, unsigned long long first_row_in_year,
@@ -147,20 +153,52 @@ void ScanUnderReadLock(const std::string &file_path, void *mapped_base, unsigned
         size_t align_slop = reinterpret_cast<uintptr_t>(span_start) - aligned_addr;
         madvise(reinterpret_cast<void *>(aligned_addr), length + align_slop, MADV_WILLNEED);
     };
-    const auto rows_at = [&](unsigned long long offset) { return static_cast<const char *>(mapped_base) + offset; };
-    const uint64_t chunk_bytes = Get().chunk_bytes;
+    // Cold-block compression. The rows a kernel sees: the mapped bytes, exactly as before, unless a frozen block overlaps them (or the file is failed,
+    // XStore_FrozenFile.h), in which case a decoded copy (xstore::frozen::MapFor is null, one relaxed load, unless some block in the process is
+    // frozen). It is asked INSIDE the chunk's READ lock, for every chunk: a freeze takes the WRITE lock of the whole block, so under the lock a block's
+    // state cannot change, while a lookup made before the lock could miss a freeze that starts mid-scan. The whole chunk is decoded before the
+    // kernel's zone-map pruning runs (plan amendment D7, Stage 1; lazy per-block decode is Stage 2). `decoded` belongs to this scan, not to the
+    // thread: nothing is kept after the scan, and a body that scans again on this thread cannot overwrite the rows it is reading.
+    // The year row of the copy comes from the byte offset itself (M2), never from first_row_in_year, so the two cannot disagree. A map of another row
+    // length is refused (F6): a scan that cannot read its rows throws rather than hand a kernel a buffer of the wrong stride.
+    std::vector<char> decoded;   // allocates only on the first chunk that needs it
+    const auto needs_copy = [&](const std::shared_ptr<frozen::FreezeMap> &map, unsigned long long offset, unsigned long long rows) {
+        if (!map || (!map->failed() && map->FrozenCount() == 0)) return false;
+        // The layout first: the range test below counts rows in the map's row length, so with another stride it would look at other blocks.
+        if (!frozen::LayoutMatches(*map, row_length)) {   // logs the full path; what() carries the file's name only
+            throw std::runtime_error("scan refused: the freeze map of " + std::filesystem::path(file_path).filename().string() + " has another row length");
+        }
+        const unsigned long long year_row = offset / row_length;
+        return map->failed() || map->AnyFrozenInRows(year_row, year_row + rows);
+    };
+    const auto rows_at = [&](unsigned long long offset, unsigned long long rows) -> const char * {
+        if (const std::shared_ptr<frozen::FreezeMap> frozen_map = frozen::MapFor(file_path); needs_copy(frozen_map, offset, rows)) {
+            return frozen::MaterializeRows(*frozen_map, static_cast<const char *>(mapped_base), offset / row_length, rows, decoded);
+        }
+        return static_cast<const char *>(mapped_base) + offset;
+    };
+    uint64_t chunk_bytes = Get().chunk_bytes;
     const unsigned long long rows_total = region_length / row_length;
 
     if (chunk_bytes == 0) {
+        bool done = false;
         {
             FileRangeLockGuard guard(file_path, first_offset, region_length, FileRangeLock::LockType::READ);
-            // Bulk prefetch hint before the row-by-row walk: one madvise() covering the whole segment instead of one page fault
-            // per first-touched page as the scan goes forward.
-            advise(first_offset, region_length);
-            body(rows_at(first_offset), rows_total, 0);
+            if (!needs_copy(frozen::MapFor(file_path), first_offset, rows_total)) {
+                // Bulk prefetch hint before the row-by-row walk: one madvise() covering the whole segment instead of one page fault
+                // per first-touched page as the scan goes forward.
+                advise(first_offset, region_length);
+                body(static_cast<const char *>(mapped_base) + first_offset, rows_total, 0);
+                done = true;
+            }
         }
-        after();
-        return;
+        if (done) {
+            after();
+            return;
+        }
+        // Something in the region is frozen: its decoded copy must stay bounded, so the region is read in slices (the calls are in order and cover
+        // the region once, which every kernel already supports).
+        chunk_bytes = XStoreTunables::FREEZE_SCAN_SLICE_BYTES;
     }
 
     const unsigned long long rows_per_block = RowsPerBlock(row_length);
@@ -177,7 +215,7 @@ void ScanUnderReadLock(const std::string &file_path, void *mapped_base, unsigned
         {
             FileRangeLockGuard guard(file_path, offset, length, FileRangeLock::LockType::READ);
             advise(offset, length);
-            more = body(rows_at(offset), end - row, row);
+            more = body(rows_at(offset, end - row), end - row, row);
         }
         after();
         if (hook) hook(chunk_number);
@@ -234,6 +272,18 @@ OrderedScan ScanRegionOrdered(const std::string &file_path, void *mapped_base, u
     std::condition_variable ready_cv, space_cv;
     size_t next_piece = 0, consumed = 0, active_producers = 0;
     bool stop = false;
+    // The first exception of a producer, the helper or the consumer (under `mutex`). A producer that throws (a decode buffer that cannot be allocated,
+    // say) stops the scan instead of reaching the top of a pool thread; the waiting consumer sees it, everything is joined, then it is rethrown here.
+    std::exception_ptr error;
+    const auto fail = [&](std::exception_ptr e) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!error) error = std::move(e);
+            stop = true;
+        }
+        ready_cv.notify_all();
+        space_cv.notify_all();
+    };
 
     const auto produce_piece = [&](size_t i) {
         const Piece &piece = pieces[i];
@@ -249,21 +299,25 @@ OrderedScan ScanRegionOrdered(const std::string &file_path, void *mapped_base, u
             [] {});
     };
     const auto producer = [&](size_t rank) {
-        for (;;) {
-            if (config.parallel_threads == 0 && rank > 0 && rank >= EffectiveThreads(config)) break;
-            size_t i;
-            {
-                std::unique_lock<std::mutex> lock(mutex);
-                if (!space_cv.wait_for(lock, 100ms, [&] { return stop || next_piece >= pieces.size() || next_piece < consumed + window; })) break;
-                if (stop || next_piece >= pieces.size()) break;
-                i = next_piece++;   // claimed and checked for room under one hold: a claimed piece is always produced
+        try {
+            for (;;) {
+                if (config.parallel_threads == 0 && rank > 0 && rank >= EffectiveThreads(config)) break;
+                size_t i;
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    if (!space_cv.wait_for(lock, 100ms, [&] { return stop || next_piece >= pieces.size() || next_piece < consumed + window; })) break;
+                    if (stop || next_piece >= pieces.size()) break;
+                    i = next_piece++;   // claimed and checked for room under one hold: a claimed piece is always produced
+                }
+                produce_piece(i);
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    slots[i % window].ready = true;
+                }
+                ready_cv.notify_all();
             }
-            produce_piece(i);
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                slots[i % window].ready = true;
-            }
-            ready_cv.notify_all();
+        } catch (...) {
+            fail(std::current_exception());
         }
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -278,31 +332,46 @@ OrderedScan ScanRegionOrdered(const std::string &file_path, void *mapped_base, u
             std::lock_guard<std::mutex> lock(mutex);
             active_producers = team;
         }
-        helper = std::thread([&] { XStorePreadPool::ParallelFor(team, producer); });
+        helper = std::thread([&] {
+            try {
+                XStorePreadPool::ParallelFor(team, producer);
+            } catch (...) {
+                // Only the pool itself can throw here (the producers catch their own): no producer of this launch runs any more.
+                fail(std::current_exception());
+                std::lock_guard<std::mutex> lock(mutex);
+                active_producers = 0;
+            }
+            ready_cv.notify_all();
+        });
     };
-    launch();
     bool more = true;
     unsigned long long rows_consumed = 0;
-    for (size_t i = 0; i < pieces.size() && more; ++i) {
-        Slot &slot = slots[i % window];
-        std::unique_lock<std::mutex> lock(mutex);
-        while (!slot.ready) {
-            if (ready_cv.wait_for(lock, 50ms, [&] { return slot.ready; })) break;
-            if (active_producers == 0 && next_piece < pieces.size()) {
-                lock.unlock();
-                detail::Relaunches().fetch_add(1);
-                launch();
-                lock.lock();
+    try {
+        launch();
+        for (size_t i = 0; i < pieces.size() && more; ++i) {
+            Slot &slot = slots[i % window];
+            std::unique_lock<std::mutex> lock(mutex);
+            while (!slot.ready && !error) {
+                if (ready_cv.wait_for(lock, 50ms, [&] { return slot.ready || error != nullptr; })) break;
+                if (active_producers == 0 && next_piece < pieces.size()) {
+                    lock.unlock();
+                    detail::Relaunches().fetch_add(1);
+                    launch();
+                    lock.lock();
+                }
             }
+            if (error) break;
+            lock.unlock();
+            more = consume(slot.out);
+            rows_consumed = pieces[i].end;
+            lock.lock();
+            slot.ready = false;
+            consumed = i + 1;
+            lock.unlock();
+            space_cv.notify_all();
         }
-        lock.unlock();
-        more = consume(slot.out);
-        rows_consumed = pieces[i].end;
-        lock.lock();
-        slot.ready = false;
-        consumed = i + 1;
-        lock.unlock();
-        space_cv.notify_all();
+    } catch (...) {
+        fail(std::current_exception());   // the consumer (or a launch) threw: the producers stop, and are joined below before it is rethrown
     }
     {
         std::lock_guard<std::mutex> lock(mutex);
@@ -310,6 +379,7 @@ OrderedScan ScanRegionOrdered(const std::string &file_path, void *mapped_base, u
     }
     space_cv.notify_all();
     if (helper.joinable()) helper.join();
+    if (error) std::rethrow_exception(error);
     return {true, rows_consumed};
 }
 

@@ -1,4 +1,5 @@
 #include "include/XStore/XStore_Internal.h"
+#include "include/XStore/XStore_FrozenFile.h"
 #include "include/XStore/XStore_WalRing.h"
 #include "include/DataStructs/TimeStruct.h"
 #include "include/DataStructs/FileRangeLock.h"
@@ -6,6 +7,7 @@
 #include "include/Logger/Logger.h"
 #include <cstring>
 #include <filesystem>
+#include <optional>
 #include <fcntl.h>
 #include <unistd.h>
 #include <vector>
@@ -64,6 +66,13 @@ void XStore::UnaryInsert(unsigned long long int unix_time, const XStore_Proto::R
     // Built here (not after the enqueue) so the year can route the record; the success message below reuses it.
     const TimeStruct curr_ts(unix_time, cfg_struct.timeresolution());
     record.year = curr_ts.year;
+    // A year a removal left blocked is refused here: an ASYNC row would be acknowledged, fail at apply and be trimmed from the ring.
+    if (xstore::frozen::FreezeRegistry::AnyKept() && xstore::frozen::YearBlocked(CachedYearFilePath(db_base_path_str, curr_ts.year))) [[unlikely]] {
+        std::string err_msg = fmt::format("[UNARY INSERT] [DB: {}] - {}.XSTORE is {}", db_name, curr_ts.year, kYearBlockedText);
+        SetTaggedStatus(return_data->mutable_insertstatus(), "[ERROR] ", err_msg);
+        spdlog::error(err_msg);
+        return;
+    }
     // Grow the index width to this row's width BEFORE any WalRecord/zone-map
     // file is created for it, so a fresh DB's first insert is born at its
     // true width instead of staying at the floor until a restart picks up
@@ -206,9 +215,17 @@ void XStore::UnaryQuery(unsigned long long int unix_time, std::string_view db_na
         FileRangeLockGuard guard(target_file_path, offset, cfg_struct.rowlength(), FileRangeLock::LockType::READ);
         // A short read (or an error) must not leave the previous call's row, possibly another DB's, in the scratch buffer: the
         // unread bytes are zero, i.e. a hole.
-        const ssize_t pread_ret = pread(fd, row_buf.data(), cfg_struct.rowlength(), static_cast<off_t>(offset));
+        // Frozen-aware (cold-block compression): the map is looked up here, under the row's READ lock.
+        const ssize_t pread_ret = xstore::frozen::Pread(target_file_path, fd, row_buf.data(), cfg_struct.rowlength(), static_cast<off_t>(offset));
         const size_t got = pread_ret > 0 ? static_cast<size_t>(pread_ret) : 0;
         if (got < static_cast<size_t>(cfg_struct.rowlength())) std::memset(row_buf.data() + got, 0, static_cast<size_t>(cfg_struct.rowlength()) - got);
+        if (pread_ret < 0) {
+            // An I/O error, or a frozen block that could not be decoded (no memory): the row is unknown, not absent.
+            const std::string err_msg = fmt::format("[UNARY QUERY] [DB: {}] - Unable to read {}.XSTORE: {}", db_name, curr_ts.year, strerror(errno));
+            SetTaggedStatus(return_data->mutable_querystatus(), "[ERROR] ", err_msg);
+            spdlog::error(err_msg);
+            return;
+        }
     }
 
     layout->DecodeToRowData(row_buf.data(), return_data->mutable_data());
@@ -288,8 +305,22 @@ XStore_Proto::UnaryDelete_REP XStore::UnaryDelete(unsigned long long int epoch_t
     unsigned long long int offset = diff * cfg_struct.rowlength();
 
     {
-        // Lock prior to file OP
-        FileRangeLockGuard guard(target_file_path, offset, cfg_struct.rowlength(), FileRangeLock::LockType::WRITE);
+        // Lock prior to file OP. Cold-block compression: a punch inside a frozen block would destroy its image, so the block is thawed first and
+        // the lock kept only once it is raw (XStore_FrozenFile.h, "writers").
+        std::optional<FileRangeLockGuard> guard;
+        try {
+            if (!xstore::frozen::LockThawedRows(
+                    target_file_path, fd, &offset, 1, static_cast<uint16_t>(cfg_struct.rowlength()),
+                    [&] { guard.emplace(target_file_path, offset, cfg_struct.rowlength(), FileRangeLock::LockType::WRITE); }, [&] { guard.reset(); },
+                    [&] { return !CfgEpochCurrent(db_name, cfg_epoch); })) {
+                return removed_meanwhile();
+            }
+        } catch (const std::exception &e) {
+            std::string err_msg = fmt::format("[UNARY DELETE] [DB: {}] - Unable to delete {} in {}.XSTORE ({})", db_name, epoch_time, curr_ts.year, e.what());
+            SetTaggedStatus(to_return.mutable_deletestatus(), "[ERROR] ", err_msg);
+            spdlog::error(err_msg);
+            return to_return;
+        }
 
         // The binding check: after the open and the lock, before the zone map or any byte is touched. An open of the
         // re-created DB's file comes after that removal's epoch bump, so it is seen here; an fd opened before the bump

@@ -105,7 +105,7 @@ protected:
         const int fd = open(data_path.c_str(), O_RDONLY);
         ASSERT_GE(fd, 0) << data_path;
         const std::vector<xstore::IndexRun> own_runs = runs != nullptr ? std::vector<xstore::IndexRun>() : RunsOf(data_path, row_length);
-        ASSERT_TRUE(store.FoldStoredRows(fd, *DynamicLayout(row_length), width, limit != 0 ? limit : catidx.TrackedColumnCount(),
+        ASSERT_TRUE(store.FoldStoredRows(fd, data_path, *DynamicLayout(row_length), width, limit != 0 ? limit : catidx.TrackedColumnCount(),
                                          runs != nullptr ? *runs : own_runs, zmap, catidx));
         close(fd);
         ASSERT_TRUE(zmap.MarkClean());
@@ -223,7 +223,7 @@ TEST_F(XStoreDeferredFoldTest, ReportsAReadFailure) {
     ASSERT_TRUE(zmap.Open((scratch->test_root / "bad.zmap").string(), kRowLength, 4));
     CatIdxFile catidx;
     ASSERT_TRUE(catidx.Open((scratch->test_root / "bad.catidx").string(), kRowLength, 4));
-    EXPECT_FALSE(store.FoldStoredRows(-1, *DynamicLayout(kRowLength), 4, 4, {{0, 10}}, zmap, catidx));
+    EXPECT_FALSE(store.FoldStoredRows(-1, std::string(), *DynamicLayout(kRowLength), 4, 4, {{0, 10}}, zmap, catidx));
 }
 
 // catidx_column_limit L: values in columns below L are folded, values at or above L are not (the bloom answers
@@ -475,7 +475,7 @@ TEST_F(XStoreDeferredFoldTest, DoubleAndEmptyColumnsPastTheCallersTrackedCountAr
         ASSERT_TRUE(catidx.Open(got_catidx, kRowLength, file_width));
         const int fd = open(path.c_str(), O_RDONLY);
         ASSERT_GE(fd, 0);
-        ASSERT_TRUE(store.FoldStoredRows(fd, *DynamicLayout(kRowLength), kTracked, kTracked, RunsOf(path, kRowLength), zmap, catidx));
+        ASSERT_TRUE(store.FoldStoredRows(fd, path, *DynamicLayout(kRowLength), kTracked, kTracked, RunsOf(path, kRowLength), zmap, catidx));
         close(fd);
         ASSERT_TRUE(zmap.MarkClean());
         ASSERT_TRUE(catidx.MarkClean());

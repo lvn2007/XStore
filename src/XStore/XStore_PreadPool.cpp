@@ -3,6 +3,8 @@
 #include <blockingconcurrentqueue.h>
 #include <algorithm>
 #include <atomic>
+#include <exception>
+#include <new>
 #include <mutex>
 #include <thread>
 
@@ -35,6 +37,10 @@ struct Job {
     std::atomic<size_t> next_index{0};
     std::atomic<size_t> outstanding_tickets;
     moodycamel::LightweightSemaphore done_sem;
+    // The first exception a call of fn threw (the others are dropped). Written before its ticket retires (acq_rel), read by ParallelFor after
+    // done_sem: an exception must never reach a worker's top (std::terminate) nor return to the caller before every ticket has retired.
+    std::atomic<bool> threw{false};
+    std::exception_ptr error;
 
     Job(const std::function<void(size_t)> *f, size_t c, size_t tickets)
         : fn(f), count(c), outstanding_tickets(tickets) {}
@@ -87,7 +93,11 @@ void WorkerLoop() {
         queue.wait_dequeue(job);
         size_t idx;
         while ((idx = job->next_index.fetch_add(1, std::memory_order_relaxed)) < job->count) {
-            (*job->fn)(idx);
+            try {
+                (*job->fn)(idx);
+            } catch (...) {
+                if (!job->threw.exchange(true, std::memory_order_relaxed)) job->error = std::current_exception();
+            }
         }
         // This ticket's turn is over -- whether it claimed and ran real
         // work above, or arrived after next_index was already exhausted
@@ -136,10 +146,19 @@ void ParallelFor(size_t count, const std::function<void(size_t)> &fn) {
     size_t tickets = std::min(count, PoolSize());
     Job job(&fn, count, tickets);
     moodycamel::BlockingConcurrentQueue<Job *> &queue = TicketQueue();
-    for (size_t i = 0; i < tickets; i++) {
-        queue.enqueue(&job);
+    size_t pushed = 0;
+    while (pushed < tickets && queue.enqueue(&job)) ++pushed;
+    if (pushed < tickets) {
+        // The queue could not allocate: the tickets never pushed retire here. If the pushed ones have all retired already, this takes the count to 0
+        // and nobody signals: then there is nothing to wait for.
+        if (pushed == 0) throw std::bad_alloc();
+        if (job.outstanding_tickets.fetch_sub(tickets - pushed, std::memory_order_acq_rel) != tickets - pushed) job.done_sem.wait();
+        // The pushed tickets ran every index (a ticket keeps claiming until the job is exhausted); an exception of fn still wins.
+        if (job.error) std::rethrow_exception(job.error);
+        return;
     }
     job.done_sem.wait();
+    if (job.error) std::rethrow_exception(job.error);
 }
 
 }  // namespace XStorePreadPool

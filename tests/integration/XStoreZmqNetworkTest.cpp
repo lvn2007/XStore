@@ -18,6 +18,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <future>
 #include <map>
 #include <random>
@@ -31,6 +32,7 @@
 #include "include/Networking/ZMQ_WireConfig.h"
 #include "include/XStore/XStore_MemoryPool.h"
 #include "include/XStore/XStore_ScanLock.h"
+#include "include/XStore/XStore_FreezeMap.h"
 #include "XStoreTestSupport.h"
 #include "XStoreZmqTestSupport.h"
 
@@ -706,6 +708,75 @@ TEST_F(XStoreZmqNetworkTest, MinMaxSumAvgRoundTripOverNetwork) {
     auto avg_rep = SendRequest<XStore_Proto::Avg_REP>(Wrap(avg_req));
     EXPECT_EQ(avg_rep.opstatus(), "SUCCESS");
     EXPECT_DOUBLE_EQ(avg_rep.opresult(), 4.2);
+}
+
+// Plan amendment F7 (cold-block compression): a scan that throws (here: its year's freeze map has another row length, ScanUnderReadLock refuses
+// it) reaches the client as an error status, not as a reply that looks complete (an empty aggregate, a short range).
+TEST_F(XStoreZmqNetworkTest, AScanThatThrowsReachesTheClientAsAnError) {
+    XStore_Proto::CreateDB_REQ create_req;
+    create_req.set_rtype(XStore_Proto::CREATEDB);
+    create_req.set_dbname("ZMQ_THROW_DB");
+    create_req.set_timeresolution(XStore_Proto::SECOND);
+    create_req.set_rowlength(128);
+    SendRequest<XStore_Proto::CreateDB_REP>(Wrap(create_req));
+    XStore_Proto::BatchInsert_REQ insert_req;
+    insert_req.set_rtype(XStore_Proto::BATCHINSERT);
+    insert_req.set_dbname("ZMQ_THROW_DB");
+    insert_req.set_durabilitymode(XStore_Proto::SYNC);
+    for (int i = 0; i < 5; i++) {
+        XStore_Proto::BatchInsert_DATA *entry = insert_req.add_batchinsert_data();
+        entry->set_timestamp(TS_2020_MID + i);
+        *entry->mutable_data() = MakeRow({FDouble(i)});
+    }
+    ASSERT_NE(SendRequest<XStore_Proto::BatchInsert_REP>(Wrap(insert_req)).insertstatus().find("Inserted 5 elements"), std::string::npos);
+    XStore_Proto::Min_REQ min_req;
+    min_req.set_rtype(XStore_Proto::MIN);
+    min_req.set_dbname("ZMQ_THROW_DB");
+    min_req.set_starttime(TS_2020_MID);
+    min_req.set_endtime(TS_2020_MID + 4);
+    min_req.set_columnidx(0);
+    ASSERT_EQ(SendRequest<XStore_Proto::Min_REP>(Wrap(min_req)).opstatus(), "SUCCESS");
+
+    // The server's own path string (its base dir is this process's cwd), as the scans look it up.
+    const std::string path = (std::filesystem::current_path() / "DataStore" / "ZMQ_THROW_DB" / "2020.XSTORE").string();
+    struct ClearRegistry {   // the failed map must not outlive this test (the server is shared by the suite), whatever assertion stops it
+        ~ClearRegistry() { xstore::frozen::FreezeRegistry::Instance().Clear(); }
+    } clear_registry;
+    {
+        std::shared_ptr<xstore::frozen::FreezeMap> map = xstore::frozen::FreezeRegistry::Instance().GetOrCreate(path, 64, 1000);
+        const std::lock_guard<std::mutex> op(map->op_mutex());
+        ASSERT_TRUE(map->MarkFailed());   // opens the gate: the scans look the map up and refuse its row length
+    }
+    // Neither the exception's text nor a server path reaches the client.
+    const auto expect_generic = [](const std::string &status) {
+        EXPECT_NE(status.find("see the server log"), std::string::npos) << status;
+        EXPECT_EQ(status.find("freeze map"), std::string::npos) << status;
+        EXPECT_EQ(status.find("DataStore"), std::string::npos) << status;
+    };
+    const auto min_rep = SendRequest<XStore_Proto::Min_REP>(Wrap(min_req));
+    EXPECT_NE(min_rep.opstatus().find("[ERROR]"), std::string::npos) << min_rep.opstatus();
+    expect_generic(min_rep.opstatus());
+    std::vector<std::string> frames;
+    ASSERT_TRUE(SendRequestMultipart(RangeRequest("ZMQ_THROW_DB", TS_2020_MID, TS_2020_MID + 4), frames, 5000));
+    std::string bytes;
+    for (const std::string &frame : frames) bytes += frame;
+    XStore_Proto::RangeQuery_REP range_rep;
+    ASSERT_TRUE(range_rep.ParseFromString(bytes));
+    EXPECT_NE(range_rep.querystatus().find("[ERROR]"), std::string::npos) << range_rep.querystatus();
+    expect_generic(range_rep.querystatus());
+    // A streaming client (the parkable path when park is on): the reply's last message carries the error.
+    XStore_Proto::Request streamed = RangeRequest("ZMQ_THROW_DB", TS_2020_MID, TS_2020_MID + 4);
+    streamed.set_streamok(true);
+    std::vector<std::vector<std::string>> messages;
+    ASSERT_TRUE(SendRequestStreaming(streamed, messages, 5000));
+    ASSERT_FALSE(messages.empty());
+    XStore_Proto::RangeQuery_REP streamed_rep;
+    ASSERT_TRUE(streamed_rep.ParseFromString(messages.back().back()));
+    EXPECT_NE(streamed_rep.querystatus().find("[ERROR]"), std::string::npos) << streamed_rep.querystatus();
+    expect_generic(streamed_rep.querystatus());
+
+    xstore::frozen::FreezeRegistry::Instance().Clear();
+    EXPECT_EQ(SendRequest<XStore_Proto::Min_REP>(Wrap(min_req)).opstatus(), "SUCCESS") << "the server kept serving";
 }
 
 // ---------------------------------------------------------------------
@@ -2098,4 +2169,40 @@ TEST_F(ParkServerTest, AParkedReplyThatItsClientDoesNotTakeForTheStallTimeIsStop
     EXPECT_LT(reply.queryresponse_size(), ROWS);
     EXPECT_TRUE(WaitForResumesToCatchUp());
     EXPECT_TRUE(QueueDrains());
+}
+
+TEST_F(XStoreZmqNetworkTest, FreezeAndThawOverTheWireKeepEveryRow) {
+    XStore_Proto::CreateDB_REQ create_req;
+    create_req.set_rtype(XStore_Proto::CREATEDB);
+    create_req.set_dbname("ZMQ_FREEZE_DB");
+    create_req.set_timeresolution(XStore_Proto::SECOND);
+    create_req.set_rowlength(128);
+    SendRequest<XStore_Proto::CreateDB_REP>(Wrap(create_req));
+    XStore_Proto::BatchInsert_REQ insert_req;
+    insert_req.set_rtype(XStore_Proto::BATCHINSERT);
+    insert_req.set_dbname("ZMQ_FREEZE_DB");
+    insert_req.set_durabilitymode(XStore_Proto::SYNC);
+    for (int i = 0; i < 20000; ++i) {
+        auto *entry = insert_req.add_batchinsert_data();
+        entry->set_timestamp(TS_2020_MID + static_cast<unsigned long long>(i));
+        *entry->mutable_data() = MakeRow({FDouble(static_cast<double>(i % 50)), FBytes(std::string(8, 'x'))});
+    }
+    ASSERT_NE(SendRequest<XStore_Proto::BatchInsert_REP>(Wrap(insert_req)).insertstatus().find("Inserted"), std::string::npos);
+
+    const XStore_Proto::Request range = RangeRequest("ZMQ_FREEZE_DB", TS_2020_MID, TS_2020_MID + 19999);
+    std::vector<std::string> before, frozen, thawed;
+    ASSERT_TRUE(SendRequestMultipart(range, before, 30000));
+
+    XStore_Proto::Request freeze;
+    freeze.mutable_freeze()->set_dbname("ZMQ_FREEZE_DB");
+    const XStore_Proto::Freeze_REP frozen_rep = SendRequest<XStore_Proto::Freeze_REP>(freeze);
+    EXPECT_GT(frozen_rep.blockschanged(), 0u) << frozen_rep.status();
+    EXPECT_LT(frozen_rep.diskbytesafter(), frozen_rep.diskbytesbefore());
+    ASSERT_TRUE(SendRequestMultipart(range, frozen, 30000));
+    EXPECT_TRUE(frozen == before) << "the same reply, byte for byte, while frozen";
+
+    freeze.mutable_freeze()->set_thaw(true);
+    EXPECT_GT(SendRequest<XStore_Proto::Freeze_REP>(freeze).blockschanged(), 0u);
+    ASSERT_TRUE(SendRequestMultipart(range, thawed, 30000));
+    EXPECT_TRUE(thawed == before) << "and after the thaw";
 }
