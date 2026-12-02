@@ -21,6 +21,8 @@
 #include <vector>
 
 #include "include/XStore/XStore_FreezeMap.h"
+#include "include/XStore/XStore_FrozenBlock.h"
+#include "include/XStore/XStore_FrozenColumns.h"
 #include "include/XStore/XStore_RowScan.h"
 #include "include/XStore/XStore_Tunables.h"
 
@@ -45,17 +47,38 @@ enum class FaultPoint { kJournalSync, kJournalWrite, kDataWrite, kPunch, kPartia
                         kJournalRemove, kFrzRemove };
 void SetFaultHookForTests(std::function<bool(FaultPoint)> hook);
 
-struct Options {
-    int level = XStoreTunables::FREEZE_ZSTD_LEVEL;
-    double min_ratio = XStoreTunables::FREEZE_MIN_RATIO;
+// The minimum saving a frozen image must reach, in percent of its block, and the same as a ratio: 100 / (100 - percent).
+void SetMinSavingPercent(unsigned percent);
+[[nodiscard]] double DefaultMinRatio();
+
+// The method choice of one year file during one Freeze call (spec 2026-11-29, "Choosing a method").
+struct MethodChooser {
+    uint32_t encoded = 0;                     // blocks encoded so far: every FREEZE_SAMPLE_EVERY-th of them is a sample
+    Method current = Method::kZstdRows;       // the smallest method of the last sample
+    Method frozen_with = Method::kZstdRows;   // the method of the last block frozen
 };
+
+struct Options {
+    double min_ratio = DefaultMinRatio();
+    const ColumnLayout *columns = nullptr;   // null: the column method cannot encode
+    MethodChooser *chooser = nullptr;        // null: every block is a sample
+    uint8_t methods = ALL_METHODS;           // the methods offered (MethodBit)
+};
+
+// The methods the operator command offers: all of them, unless a test narrows them.
+void SetOfferedMethodsForTests(uint8_t methods);
+[[nodiscard]] uint8_t OfferedMethods();
+
+// The image to freeze a block with. A sample block tries every offered method and keeps the smallest; another uses the chooser's current one.
+// False: no offered method could encode the block.
+[[nodiscard]] bool ChooseImage(const std::string &raw, uint32_t row_count, uint64_t sequence, const Options &options, std::string &image, Method &method);
 
 // kRetired: the map was retired by the registry (the year is being removed or replaced): nothing was done, the caller abandons the year (F3).
 // kError also covers a failed file (FreezeMap::failed()) and a failure that was undone or fail-stopped.
 enum class FreezeResult { kFrozen, kAlreadyFrozen, kNotFreezable, kNotCompressible, kError, kRetired };
 
 // Compresses one freeze block in place. Holds the WRITE range lock of the whole block and the file's op mutex throughout (Stage 1; Stage 2's freezer
-// compresses without the lock and checks a write generation instead). kNotCompressible: it would not shrink to 1 / min_ratio, or holds no rows at all.
+// compresses without the lock and checks a write generation instead). kNotCompressible: no offered method reached min_ratio, or the block holds no rows.
 [[nodiscard]] FreezeResult FreezeBlock(int fd, FreezeMap &map, uint64_t block, const Options &options = {});
 // Writes the block's raw rows back (zero pages stay holes). True also when the block was already raw. False: not thawed (a damaged image, an I/O
 // error, a failed file, or a retired map: callers that must tell the last one apart test map.retired() after a false return).

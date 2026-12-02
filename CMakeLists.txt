@@ -492,6 +492,8 @@ add_library(xstore_core STATIC
         src/XStore/XStore_Crc32c.cpp
         src/XStore/XStore_FrozenBlock.cpp
         include/XStore/XStore_FrozenBlock.h
+        src/XStore/XStore_FrozenColumns.cpp
+        include/XStore/XStore_FrozenColumns.h
         src/XStore/XStore_FreezeMap.cpp
         include/XStore/XStore_FreezeMap.h
         src/XStore/XStore_FrozenFile.cpp

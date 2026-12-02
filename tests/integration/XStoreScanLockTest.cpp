@@ -23,6 +23,8 @@
 #include <cstdlib>
 #include <new>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 // Counts the allocations of 24 KiB up to 256 KiB (a value vector of the test rows is 32 KiB per zone-map block; Percentile's histograms are
 // 256 KiB and 512 KiB) while armed. Replaces the global operator new of this test binary only to count.
@@ -515,3 +517,96 @@ TEST_F(ScanLockTest, RangeQuerySendsItsOutputWithNoLockHeld) {
     ASSERT_TRUE(rep.ParseFromString(buf));
     EXPECT_EQ(rep.queryresponse_size(), static_cast<int>(kRows));
 }
+
+// The madvise hint of a chunk that overlaps frozen blocks: only the pages an image occupies, never the holes the freeze punched
+// behind it (a hint over a hole faults in zero pages).
+namespace {
+
+constexpr uint64_t kPage = 4096;
+using Advised = std::vector<std::pair<unsigned long long, unsigned long long>>;
+
+Advised AdviseOf(const xstore::frozen::FreezeMap *map, uint64_t offset, uint64_t length, uint16_t row_length) {
+    Advised calls;
+    xstore::scanlock::ForEachAdviseRange(map, offset, length, row_length, kPage,
+                                         [&](unsigned long long begin, unsigned long long bytes) { calls.emplace_back(begin, bytes); });
+    return calls;
+}
+
+uint64_t AdvisedBytes(const Advised &calls) {
+    uint64_t total = 0;
+    for (const auto &call : calls) total += call.second;
+    return total;
+}
+
+TEST(FrozenScanAdviseTest, TheImagePagesStartAtTheFirstPageOfTheImageAndEndAtTheLastPageHoldingImageBytes) {
+    using xstore::scanlock::ImagePageRange;
+    constexpr auto Same = [](xstore::scanlock::ByteRange r, uint64_t begin, uint64_t length) { return r.begin == begin && r.length == length; };
+    EXPECT_TRUE(Same(ImagePageRange(0, 100, kPage), 0, kPage)) << "a block at the start of the chunk, one page";
+    EXPECT_TRUE(Same(ImagePageRange(5000, 100, kPage), kPage, kPage)) << "starts mid-page, stays in it";
+    EXPECT_TRUE(Same(ImagePageRange(4095, 2, kPage), 0, 2 * kPage)) << "two bytes across a page boundary";
+    EXPECT_TRUE(Same(ImagePageRange(5000, 3 * kPage - 5000, kPage), kPage, 2 * kPage)) << "ends exactly on a page boundary: no extra page";
+    EXPECT_TRUE(Same(ImagePageRange(3 * kPage, 2 * kPage, kPage), 3 * kPage, 2 * kPage)) << "aligned start and end";
+    EXPECT_TRUE(Same(ImagePageRange(2 * kPage, 1, kPage), 2 * kPage, kPage)) << "one byte";
+    EXPECT_TRUE(Same(ImagePageRange(2 * kPage, kPage, kPage), 2 * kPage, kPage)) << "exactly one page";
+    EXPECT_TRUE(Same(ImagePageRange(2 * kPage, kPage + 1, kPage), 2 * kPage, 2 * kPage)) << "one byte over a page";
+    EXPECT_EQ(ImagePageRange(7 * kPage + 17, 0, kPage).length, 0u) << "no image, nothing to advise";
+}
+
+TEST(FrozenScanAdviseTest, WithoutFrozenBlocksTheWholeChunkIsAdvisedInOneCall) {
+    constexpr uint64_t block = 262144;   // 512-byte rows: a zone-map block of 4096 rows is cut into 8 freeze blocks of 512 rows
+    const xstore::frozen::FreezeMap map("unused.XSTORE", kRowLength, kRows);
+    const Advised whole{{3 * block, 5 * block}};
+    EXPECT_EQ(AdviseOf(nullptr, 3 * block, 5 * block, kRowLength), whole);
+    EXPECT_EQ(AdviseOf(&map, 3 * block, 5 * block, kRowLength), whole);
+    EXPECT_TRUE(AdviseOf(&map, 3 * block, 0, kRowLength).empty());
+}
+
+TEST(FrozenScanAdviseTest, AFrozenBlockInsideTheChunkIsAdvisedByItsImagePagesOnlyAndRawBlocksByTheirWholeRange) {
+    constexpr uint64_t block = 262144;
+    xstore::frozen::FreezeMap map("unused.XSTORE", kRowLength, kRows);
+    map.SetFrozen(5, 10000, 1);   // three pages of image, 61 pages of hole behind it
+    EXPECT_EQ(AdviseOf(&map, 3 * block, 6 * block, kRowLength), (Advised{{3 * block, 2 * block}, {5 * block, 3 * kPage}, {6 * block, 3 * block}}));
+    map.SetFrozen(7, 4 * kPage, 2);   // an image that ends exactly on a page boundary
+    EXPECT_EQ(AdviseOf(&map, 3 * block, 6 * block, kRowLength),
+              (Advised{{3 * block, 2 * block}, {5 * block, 3 * kPage}, {6 * block, block}, {7 * block, 4 * kPage}, {8 * block, block}}));
+}
+
+TEST(FrozenScanAdviseTest, FrozenBlocksAtTheChunkEdgesLeaveNoRawCallAndAChunkThatStartsInsideOneAdvisesItsWholeImage) {
+    constexpr uint64_t block = 262144;
+    xstore::frozen::FreezeMap map("unused.XSTORE", kRowLength, kRows);
+    map.SetFrozen(2, 100, 1);
+    map.SetFrozen(3, 100, 2);
+    EXPECT_EQ(AdviseOf(&map, 2 * block, 2 * block, kRowLength), (Advised{{2 * block, kPage}, {3 * block, kPage}}));
+    // The decode reads the whole image even when the chunk holds only a middle part of the block's rows.
+    EXPECT_EQ(AdviseOf(&map, 2 * block + 8 * kPage, block, kRowLength), (Advised{{2 * block, kPage}, {3 * block, kPage}}));
+}
+
+TEST(FrozenScanAdviseTest, AnImageThatSharesItsFirstPageWithTheBlockBeforeIsAdvisedFromThatPage) {
+    constexpr uint16_t row_length = 1000;   // 2097 rows per zone-map block, 263 per freeze block: block starts are not page aligned
+    xstore::frozen::FreezeMap map("unused.XSTORE", row_length, 20'000);
+    const xstore::frozen::Geometry &g = map.geometry();
+    ASSERT_NE(g.ByteOffset(1) % kPage, 0u);
+    map.SetFrozen(1, 20000, 1);
+    const uint64_t begin = g.ByteOffset(1) / kPage * kPage, end = (g.ByteOffset(1) + 20000 + kPage - 1) / kPage * kPage;
+    const Advised calls = AdviseOf(&map, 0, 3 * g.ByteLength(0), row_length);
+    ASSERT_EQ(calls.size(), 3u);
+    EXPECT_EQ(calls[0], (std::pair<unsigned long long, unsigned long long>{0, g.ByteOffset(1)}));
+    EXPECT_EQ(calls[1], (std::pair<unsigned long long, unsigned long long>{begin, end - begin}));
+    EXPECT_EQ(calls[2].first, g.ByteOffset(1) + g.ByteLength(1));
+}
+
+TEST(FrozenScanAdviseTest, ALengthThatCannotBeRightIsClampedToTheBlockAndAFailedOrForeignMapAdvisesTheWholeChunk) {
+    constexpr uint64_t block = 262144;
+    xstore::frozen::FreezeMap map("unused.XSTORE", kRowLength, kRows);
+    map.SetFrozen(5, 0xFFFFFFFFu, 1);
+    const Advised clamped = AdviseOf(&map, 4 * block, 3 * block, kRowLength);
+    ASSERT_EQ(clamped.size(), 3u);
+    EXPECT_EQ(clamped[1].first, 5 * block);
+    EXPECT_EQ(clamped[1].second, block);
+    EXPECT_EQ(AdviseOf(&map, 4 * block, 3 * block, kRowLength + 1), (Advised{{4 * block, 3 * block}})) << "another row length: the scan refuses it, the hint stays whole";
+    ASSERT_TRUE(map.MarkFailed());
+    EXPECT_EQ(AdviseOf(&map, 4 * block, 3 * block, kRowLength), (Advised{{4 * block, 3 * block}})) << "a failed file reads whole blocks, images or not";
+    EXPECT_EQ(AdvisedBytes(AdviseOf(&map, 0, 8 * block, kRowLength)), 8 * block);
+}
+
+}  // namespace

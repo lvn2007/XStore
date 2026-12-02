@@ -28,6 +28,12 @@ std::string RandomBytes(size_t n, uint32_t seed) {
     return s;
 }
 
+// What FreezeBlock does with one method: build the image and apply the size rule.
+bool Freeze(const std::string &raw, uint32_t row_count, uint64_t sequence, double min_ratio, std::string &image, Method method = Method::kZstdRows) {
+    return EncodeBlock(method, raw.data(), static_cast<uint32_t>(raw.size()), row_count, sequence, nullptr, image) &&
+           ImageSavesEnough(image.size(), static_cast<uint32_t>(raw.size()), min_ratio);
+}
+
 // The CRC32C of the whole image with the crc field zeroed, in one pass: computed here, not by the code under test.
 uint32_t ImageCrcOf(std::string image) {
     std::memset(image.data() + offsetof(BlockHeader, crc), 0, sizeof(uint32_t));
@@ -44,17 +50,18 @@ std::string Forged(std::string image, size_t offset, Field value) {
 }
 
 constexpr uint32_t DAMAGE_RAW_BYTES = 64 * 1024;
+constexpr uint32_t DAMAGE_ROWS = 512;
 
 std::string GoodImage() {
     const std::string raw = Rows(DAMAGE_RAW_BYTES);
     std::string image;
-    EXPECT_TRUE(EncodeBlock(raw.data(), DAMAGE_RAW_BYTES, 512, 3, 3, 1.5, image));
+    EXPECT_TRUE(Freeze(raw, DAMAGE_ROWS, 3, 1.5, image));
     return image;
 }
 
 DecodeStatus Decode(const std::string &image, uint32_t expected = DAMAGE_RAW_BYTES) {
     std::vector<char> out(expected);
-    return DecodeBlock(image.data(), image.size(), expected, out.data());
+    return DecodeBlock(image.data(), image.size(), expected, DAMAGE_ROWS, out.data());
 }
 
 TEST(FrozenBlockTest, HeaderIs64BytesAndTheMagicIsNotARowMarker) {
@@ -66,12 +73,12 @@ TEST(FrozenBlockTest, HeaderIs64BytesAndTheMagicIsNotARowMarker) {
 TEST(FrozenBlockTest, ABlockRoundTripsWithItsSequence) {
     const std::string raw = Rows(256 * 1024);
     std::string image;
-    ASSERT_TRUE(EncodeBlock(raw.data(), static_cast<uint32_t>(raw.size()), 2048, 7, 3, 1.5, image));
+    ASSERT_TRUE(Freeze(raw, 2048, 7, 1.5, image));
     EXPECT_TRUE(LooksFrozen(image.data()));
     EXPECT_LT(image.size() * 3, raw.size());
     std::string back(raw.size(), '\x7f');
     uint64_t sequence = 0;
-    ASSERT_EQ(DecodeBlock(image.data(), image.size(), static_cast<uint32_t>(raw.size()), back.data(), &sequence), DecodeStatus::kOk);
+    ASSERT_EQ(DecodeBlock(image.data(), image.size(), static_cast<uint32_t>(raw.size()), 2048, back.data(), &sequence), DecodeStatus::kOk);
     EXPECT_EQ(back, raw);
     EXPECT_EQ(sequence, 7u);
 }
@@ -79,13 +86,13 @@ TEST(FrozenBlockTest, ABlockRoundTripsWithItsSequence) {
 TEST(FrozenBlockTest, DataThatDoesNotCompressEnoughIsNotFrozen) {
     const std::string raw = RandomBytes(256 * 1024, 5);
     std::string image;
-    EXPECT_FALSE(EncodeBlock(raw.data(), static_cast<uint32_t>(raw.size()), 2048, 1, 3, 1.5, image));
+    EXPECT_FALSE(Freeze(raw, 2048, 1, 1.5, image));
 }
 
 TEST(FrozenBlockTest, TheRatioThresholdIsHonoured) {
     const std::string raw = Rows(256 * 1024);
     std::string image;
-    EXPECT_FALSE(EncodeBlock(raw.data(), static_cast<uint32_t>(raw.size()), 2048, 1, 3, 1e6, image)) << "an impossible ratio freezes nothing";
+    EXPECT_FALSE(Freeze(raw, 2048, 1, 1e6, image)) << "an impossible ratio freezes nothing";
 }
 
 TEST(FrozenBlockTest, ARawSlotIsNotFrozenAndANonImageIsReportedAsSuch) {
@@ -94,16 +101,16 @@ TEST(FrozenBlockTest, ARawSlotIsNotFrozenAndANonImageIsReportedAsSuch) {
     EXPECT_FALSE(LooksFrozen(raw_slot));
     EXPECT_FALSE(LooksFrozen(hole));
     std::vector<char> out(16);
-    EXPECT_EQ(DecodeBlock(raw_slot, sizeof raw_slot, 16, out.data()), DecodeStatus::kNotFrozen);
-    EXPECT_EQ(DecodeBlock(hole, sizeof hole, 16, out.data()), DecodeStatus::kNotFrozen);
+    EXPECT_EQ(DecodeBlock(raw_slot, sizeof raw_slot, 16, 1, out.data()), DecodeStatus::kNotFrozen);
+    EXPECT_EQ(DecodeBlock(hole, sizeof hole, 16, 1, out.data()), DecodeStatus::kNotFrozen);
 }
 
 TEST(FrozenBlockTest, EveryKindOfDamageIsDetected) {
     const std::string raw = Rows(64 * 1024);
     std::string image;
-    ASSERT_TRUE(EncodeBlock(raw.data(), static_cast<uint32_t>(raw.size()), 512, 3, 3, 1.5, image));
+    ASSERT_TRUE(Freeze(raw, 512, 3, 1.5, image));
     std::string out(raw.size(), '\0');
-    const auto decode = [&](const std::string &img, uint32_t expected) { return DecodeBlock(img.data(), img.size(), expected, out.data()); };
+    const auto decode = [&](const std::string &img, uint32_t expected) { return DecodeBlock(img.data(), img.size(), expected, DAMAGE_ROWS, out.data()); };
 
     EXPECT_EQ(decode(image, static_cast<uint32_t>(raw.size()) + 1), DecodeStatus::kCorrupt) << "a different raw length than the caller expects";
     EXPECT_EQ(decode(image, static_cast<uint32_t>(raw.size()) - 1), DecodeStatus::kCorrupt) << "a shorter raw length than the image holds";
@@ -128,8 +135,20 @@ TEST(FrozenBlockTest, AForgedHeaderWithAValidCrcIsRefused) {
     const std::string image = GoodImage();
     ASSERT_EQ(Decode(Forged(image, offsetof(BlockHeader, sequence), uint64_t{9})), DecodeStatus::kOk) << "the resealing itself must be right";
     EXPECT_EQ(Decode(Forged(image, offsetof(BlockHeader, version), uint8_t{2})), DecodeStatus::kCorrupt) << "version";
-    EXPECT_EQ(Decode(Forged(image, offsetof(BlockHeader, codec), uint8_t{2})), DecodeStatus::kCorrupt) << "codec";
+    EXPECT_EQ(Decode(Forged(image, offsetof(BlockHeader, codec), uint8_t{9})), DecodeStatus::kCorrupt) << "codec";
     EXPECT_EQ(Decode(Forged(image, offsetof(BlockHeader, flags), uint8_t{1})), DecodeStatus::kCorrupt) << "flags";
+}
+
+// 256 divides the block, so the shuffle decoder would take 512-byte slots and return kOk with permuted rows if nothing compared the count.
+TEST(FrozenBlockTest, ARowCountThatDividesTheBlockButIsNotTheCallersIsRefused) {
+    const std::string raw = Rows(DAMAGE_RAW_BYTES);
+    std::string image;
+    ASSERT_TRUE(Freeze(raw, DAMAGE_ROWS, 3, 1.25, image, Method::kShuffle));
+    ASSERT_EQ(static_cast<uint8_t>(image[offsetof(BlockHeader, codec)]), 2);
+    ASSERT_EQ(Decode(Forged(image, offsetof(BlockHeader, sequence), uint64_t{9})), DecodeStatus::kOk) << "the resealing itself must be right";
+    EXPECT_EQ(Decode(Forged(image, offsetof(BlockHeader, row_count), uint32_t{DAMAGE_ROWS / 2})), DecodeStatus::kCorrupt) << "shuffle, 512 -> 256";
+    EXPECT_EQ(Decode(Forged(image, offsetof(BlockHeader, row_count), uint32_t{2 * DAMAGE_ROWS})), DecodeStatus::kCorrupt) << "shuffle, 512 -> 1024";
+    EXPECT_EQ(Decode(Forged(GoodImage(), offsetof(BlockHeader, row_count), uint32_t{256})), DecodeStatus::kCorrupt) << "zstd, 512 -> 256";
 }
 
 TEST(FrozenBlockTest, ARawLengthTheFrameDoesNotDeliverIsRefused) {
@@ -150,7 +169,7 @@ TEST(FrozenBlockTest, ATruncatedImageInAnExactBufferIsRefused) {
     std::vector<char> out(DAMAGE_RAW_BYTES);
     for (const size_t length : {image.size() - 1, BLOCK_HEADER_BYTES, size_t{30}}) {
         const std::vector<char> cut(image.data(), image.data() + length);
-        EXPECT_EQ(DecodeBlock(cut.data(), cut.size(), DAMAGE_RAW_BYTES, out.data()), DecodeStatus::kCorrupt) << "length " << length;
+        EXPECT_EQ(DecodeBlock(cut.data(), cut.size(), DAMAGE_RAW_BYTES, DAMAGE_ROWS, out.data()), DecodeStatus::kCorrupt) << "length " << length;
     }
 }
 
@@ -159,7 +178,7 @@ TEST(FrozenBlockTest, ADeclaredSizeShorterThanTheImageIsRefused) {
     const std::string image = GoodImage();
     std::vector<char> out(DAMAGE_RAW_BYTES);
     for (const size_t declared : {image.size() - 1, BLOCK_HEADER_BYTES - 1}) {
-        EXPECT_EQ(DecodeBlock(image.data(), declared, DAMAGE_RAW_BYTES, out.data()), DecodeStatus::kCorrupt) << "declared " << declared;
+        EXPECT_EQ(DecodeBlock(image.data(), declared, DAMAGE_RAW_BYTES, DAMAGE_ROWS, out.data()), DecodeStatus::kCorrupt) << "declared " << declared;
     }
 }
 
@@ -167,17 +186,63 @@ TEST(FrozenBlockTest, AnImageIsAlwaysSmallerThanItsBlockWhateverTheRatio) {
     const std::string noise = RandomBytes(4096, 11);
     std::string image;
     for (const double ratio : {0.5, 0.0, -1.0, std::numeric_limits<double>::quiet_NaN()}) {
-        EXPECT_FALSE(EncodeBlock(noise.data(), static_cast<uint32_t>(noise.size()), 32, 1, 3, ratio, image)) << "ratio " << ratio;
+        EXPECT_FALSE(Freeze(noise, 32, 1, ratio, image)) << "ratio " << ratio;
     }
     // A growing zero tail walks the image size across the raw length, the equal case included.
     int frozen = 0;
     for (size_t tail = 0; tail < 256; ++tail) {
         const std::string raw = noise + std::string(tail, '\0');
-        if (!EncodeBlock(raw.data(), static_cast<uint32_t>(raw.size()), 32, 1, 3, 0.0, image)) continue;
+        if (!Freeze(raw, 32, 1, 0.0, image)) continue;
         ++frozen;
         EXPECT_LT(image.size(), raw.size()) << "tail " << tail;
     }
     EXPECT_GT(frozen, 0) << "the walk must reach images that are accepted";
+}
+
+TEST(FrozenBlockTest, ShuffleAndUnshuffleAreInverseAtEverySize) {
+    for (const size_t rows : {size_t{1}, size_t{15}, size_t{16}, size_t{17}, size_t{33}, size_t{187}}) {
+        for (const size_t length : {size_t{1}, size_t{15}, size_t{16}, size_t{17}, size_t{31}, size_t{48}, size_t{130}}) {
+            const std::string noise = RandomBytes(rows * length, static_cast<uint32_t>(rows * 1000 + length));
+            // Exact-size buffers, so that AddressSanitizer sees any access outside them.
+            const std::vector<char> source(noise.begin(), noise.end());
+            std::vector<char> planes(source.size()), back(source.size(), '\x7f');
+            detail::ShuffleBytes(source.data(), rows, length, planes.data());
+            for (size_t b = 0; b < length; ++b) ASSERT_EQ(planes[b * rows + rows - 1], source[(rows - 1) * length + b]);
+            detail::UnshuffleBytes(planes.data(), rows, length, back.data());
+            ASSERT_TRUE(back == source) << rows << " rows of " << length;
+        }
+    }
+}
+
+TEST(FrozenBlockTest, AShuffledBlockRoundTrips) {
+    const std::string raw = Rows(256 * 1024);
+    std::string image;
+    ASSERT_TRUE(Freeze(raw, 2048, 5, 1.25, image, Method::kShuffle));
+    EXPECT_EQ(static_cast<uint8_t>(image[offsetof(BlockHeader, codec)]), 2);
+    std::string back(raw.size(), '\x7f');
+    ASSERT_EQ(DecodeBlock(image.data(), image.size(), static_cast<uint32_t>(raw.size()), 2048, back.data()), DecodeStatus::kOk);
+    EXPECT_EQ(back, raw);
+}
+
+TEST(FrozenBlockTest, ShuffleNeedsWholeRows) {
+    const std::string raw = Rows(4096 + 1);
+    std::string image;
+    EXPECT_FALSE(EncodeBlock(Method::kShuffle, raw.data(), static_cast<uint32_t>(raw.size()), 32, 1, nullptr, image));
+}
+
+TEST(FrozenBlockTest, AShuffledImageWhoseRowCountDoesNotDivideTheBlockIsRefused) {
+    const std::string raw = Rows(DAMAGE_RAW_BYTES);
+    std::string image;
+    ASSERT_TRUE(Freeze(raw, 512, 1, 1.25, image, Method::kShuffle));
+    EXPECT_EQ(Decode(Forged(image, offsetof(BlockHeader, row_count), uint32_t{513})), DecodeStatus::kCorrupt);
+    EXPECT_EQ(Decode(Forged(image, offsetof(BlockHeader, row_count), uint32_t{0})), DecodeStatus::kCorrupt);
+}
+
+TEST(FrozenBlockTest, MethodNamesAndBits) {
+    EXPECT_STREQ(MethodName(Method::kZstdRows), "zstd");
+    EXPECT_STREQ(MethodName(Method::kShuffle), "shuffle");
+    EXPECT_STREQ(MethodName(Method::kColumns), "columns");
+    EXPECT_EQ(ALL_METHODS, 0b111);
 }
 
 }  // namespace

@@ -135,6 +135,46 @@ inline std::function<void(uint64_t)> ChunkHook() {
     return detail::Hook();
 }
 
+struct ByteRange {
+    uint64_t begin;
+    uint64_t length;
+};
+
+// The pages of the file that hold a frozen block's image: from the page of the block's first byte through the page of the image's last byte (the
+// same rounding as the freeze, which leaves that last page and punches the pages behind it). A page shared with a neighbour block is included.
+[[nodiscard]] constexpr ByteRange ImagePageRange(uint64_t block_offset, uint64_t image_length, uint64_t page_size) {
+    const uint64_t begin = block_offset / page_size * page_size;
+    if (image_length == 0) return {begin, 0};
+    return {begin, (block_offset + image_length + page_size - 1) / page_size * page_size - begin};
+}
+
+// Calls advise(begin, length) for the byte ranges a scan of the chunk [offset, offset + length) is going to read. A frozen block is advised by its
+// image pages only: the freeze punched the pages behind the image, and a WILLNEED over a hole faults in zero pages that nothing reads (cold Sum
+// over category-codes data: 701 -> 358 ms). A raw block, and every chunk of a file with no frozen block, keep their whole range, merged into
+// one call per run. The decode reads the whole image, so a frozen block the chunk only overlaps is advised whole too. Only a hint, asked under the
+// chunk's READ lock (which keeps a freeze or thaw of any block it overlaps out); a stale answer would advise too little or too much, nothing else.
+// A failed map, or one of another row length, reads whole ranges.
+template <typename Advise>
+void ForEachAdviseRange(const frozen::FreezeMap *map, uint64_t offset, uint64_t length, uint16_t row_length, uint64_t page_size, Advise &&advise) {
+    if (length == 0) return;
+    if (map == nullptr || map->failed() || map->FrozenCount() == 0 || map->geometry().row_length != row_length) {
+        advise(offset, length);
+        return;
+    }
+    const frozen::Geometry &g = map->geometry();
+    const uint64_t end = offset + length;
+    const uint64_t last_block = g.BlockOfRow((end - 1) / row_length);
+    uint64_t raw_begin = offset;   // the start of the raw run not advised yet
+    for (uint64_t block = g.BlockOfRow(offset / row_length); (block = map->NextFrozenAtOrAfter(block, last_block + 1)) < map->block_count(); ++block) {
+        const uint64_t block_begin = g.ByteOffset(block);
+        if (block_begin > raw_begin) advise(raw_begin, block_begin - raw_begin);
+        const ByteRange image = ImagePageRange(block_begin, std::min<uint64_t>(map->FrozenLength(block), g.ByteLength(block)), page_size);
+        if (image.length != 0) advise(image.begin, image.length);
+        raw_begin = std::max(raw_begin, block_begin + g.ByteLength(block));
+    }
+    if (raw_begin < end) advise(raw_begin, end - raw_begin);
+}
+
 // Runs body(rows_base, rows, row_offset) over the `region_length` bytes at `first_offset` of the mapped year file, each call
 // under a READ lock on its chunk only. row_offset is the first row of the call counted from the start of the region; the
 // calls are in order and together cover the region once. body returns false to stop the scan. after() runs after each
@@ -214,7 +254,8 @@ void ScanUnderReadLock(const std::string &file_path, void *mapped_base, unsigned
         bool more = true;
         {
             FileRangeLockGuard guard(file_path, offset, length, FileRangeLock::LockType::READ);
-            advise(offset, length);
+            const std::shared_ptr<frozen::FreezeMap> frozen_map = frozen::MapFor(file_path);
+            ForEachAdviseRange(frozen_map.get(), offset, length, row_length, static_cast<uint64_t>(PAGE_SIZE), advise);
             more = body(rows_at(offset, end - row), end - row, row);
         }
         after();

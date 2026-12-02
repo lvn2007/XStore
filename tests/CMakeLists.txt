@@ -47,6 +47,7 @@ add_executable(xstore_tests
         integration/XStoreSyscallFault.cpp
         integration/XStoreWireFrameTest.cpp
         integration/XStoreFrozenBlockTest.cpp
+        integration/XStoreFrozenColumnsTest.cpp
         integration/XStoreFreezeMapTest.cpp
         integration/XStoreFrozenFileTest.cpp
         integration/XStoreFrozenReadTest.cpp
@@ -308,3 +309,7 @@ endif()
 # not a test. Standalone: only zstd.
 add_executable(freeze_sizing perf/FreezeSizing.cpp)
 target_link_libraries(freeze_sizing PRIVATE xstore_zstd)
+
+# frozen_decode: time to unpack one freeze block per method (docs/superpowers/plans/2026-11-29-frozen-block-methods.md, Task 4). A tool, not a test.
+add_executable(frozen_decode perf/FrozenDecode.cpp)
+target_link_libraries(frozen_decode PRIVATE xstore_core)

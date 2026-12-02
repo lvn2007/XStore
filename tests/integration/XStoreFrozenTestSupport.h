@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -53,10 +54,25 @@ inline XStore_Proto::RowData TypedRowOf(uint64_t i) {
     return MakeRow(f);
 }
 
+// XSTORE_TEST_FREEZE_METHOD (zstd | shuffle | columns): the one method the frozen suites freeze with. Unset: all of them (the automatic choice).
+// 0: any other value, which a suite's SetUp fails on.
+inline uint8_t MethodsFromEnvironment() {
+    const char *value = std::getenv("XSTORE_TEST_FREEZE_METHOD");
+    if (value == nullptr) return xstore::frozen::ALL_METHODS;
+    for (const xstore::frozen::Method method : xstore::frozen::METHODS) {
+        if (std::string_view(value) == xstore::frozen::MethodName(method)) return xstore::frozen::MethodBit(method);
+    }
+    return 0;
+}
+constexpr const char *BAD_METHOD_MESSAGE = "XSTORE_TEST_FREEZE_METHOD must be zstd, shuffle or columns";
+
 class XStoreFrozenFixture : public ::testing::Test {
 protected:
     virtual bool Typed() const { return false; }   // true: both databases have TYPED_SCHEMA and TypedRowOf rows
     void SetUp() override {
+        const uint8_t methods = MethodsFromEnvironment();
+        ASSERT_NE(methods, 0) << BAD_METHOD_MESSAGE;
+        xstore::frozen::SetOfferedMethodsForTests(methods);
         const TimeStruct ts(static_cast<std::time_t>(T0), XStore_Proto::SECOND);
         ASSERT_EQ(ts.year, YEAR);
         ASSERT_EQ((T0 - static_cast<unsigned long long>(ts.first_epoch)) % RowsPerBlock(ROW_LENGTH), 0u) << "T0 must start a zone-map block";
@@ -91,6 +107,7 @@ protected:
         xstore::frozen::SetStepHookForTests({});
         xstore::frozen::SetFaultHookForTests({});
         xstore::frozen::SetReadAllocationThrowsForTests(false);
+        xstore::frozen::SetOfferedMethodsForTests(xstore::frozen::ALL_METHODS);
         store.reset();
         xstore::frozen::FreezeRegistry::Instance().Clear();
     }

@@ -380,8 +380,30 @@ TEST_F(FreezeMapFiles, RebuildFromBlocksFindsTheImagesInTheDataFile) {
     ASSERT_EQ(ftruncate(fd, static_cast<off_t>(rows * 1408)), 0);
     std::string raw(g.ByteLength(4), '\x01');
     std::string image;
-    ASSERT_TRUE(EncodeBlock(raw.data(), static_cast<uint32_t>(raw.size()), static_cast<uint32_t>(g.RowCount(4)), 11, 3, 1.5, image));
+    ASSERT_TRUE(EncodeBlock(Method::kZstdRows, raw.data(), static_cast<uint32_t>(raw.size()), static_cast<uint32_t>(g.RowCount(4)), 11, nullptr, image));
     ASSERT_EQ(pwrite(fd, image.data(), image.size(), static_cast<off_t>(g.ByteOffset(4))), static_cast<ssize_t>(image.size()));
+    auto map = FreezeRegistry::Instance().GetOrCreate(path, 1408, rows);
+    ASSERT_TRUE(map->RebuildFromBlocks(fd));
+    close(fd);
+    EXPECT_TRUE(map->IsFrozen(4));
+    EXPECT_EQ(map->FrozenLength(4), image.size());
+    EXPECT_EQ(map->Sequence(4), 11u);
+    EXPECT_EQ(map->FrozenCount(), 1u);
+}
+
+// A codec the rebuild refused would leave the block listed as damaged: frozen, but with the block's length instead of the image's.
+TEST_F(FreezeMapFiles, RebuildFromBlocksAcceptsAByteShuffleImage) {
+    const Geometry g = Geometry::For(1408);
+    const uint64_t rows = g.rows_per_zone_block * 2;
+    const int fd = open(path.c_str(), O_RDWR);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(ftruncate(fd, static_cast<off_t>(rows * 1408)), 0);
+    std::string raw(g.ByteLength(4), '\x01');
+    std::string image;
+    ASSERT_TRUE(EncodeBlock(Method::kShuffle, raw.data(), static_cast<uint32_t>(raw.size()), static_cast<uint32_t>(g.RowCount(4)), 11, nullptr, image));
+    ASSERT_LT(image.size(), g.ByteLength(4));
+    ASSERT_EQ(pwrite(fd, image.data(), image.size(), static_cast<off_t>(g.ByteOffset(4))), static_cast<ssize_t>(image.size()));
+    std::filesystem::remove(FreezeMap::FrzPath(path));
     auto map = FreezeRegistry::Instance().GetOrCreate(path, 1408, rows);
     ASSERT_TRUE(map->RebuildFromBlocks(fd));
     close(fd);
@@ -401,7 +423,7 @@ TEST_F(FreezeMapFiles, RebuildTreatsAnImpossibleHeaderAsADamagedFrozenBlock) {
     const auto write_image = [&](uint64_t block, const std::function<void(BlockHeader &)> &mutate) {
         std::string raw(g.ByteLength(block), '\x01');
         std::string image;
-        ASSERT_TRUE(EncodeBlock(raw.data(), static_cast<uint32_t>(raw.size()), static_cast<uint32_t>(g.RowCount(block)), 7, 3, 1.5, image));
+        ASSERT_TRUE(EncodeBlock(Method::kZstdRows, raw.data(), static_cast<uint32_t>(raw.size()), static_cast<uint32_t>(g.RowCount(block)), 7, nullptr, image));
         BlockHeader header;
         std::memcpy(&header, image.data(), sizeof header);
         const size_t payload = image.size() - BLOCK_HEADER_BYTES;
@@ -422,13 +444,13 @@ TEST_F(FreezeMapFiles, RebuildTreatsAnImpossibleHeaderAsADamagedFrozenBlock) {
     };
     const std::vector<Case> cases = {
         {1, "version", [](BlockHeader &h) { h.version = BLOCK_VERSION + 1; }, false},
-        {2, "codec", [](BlockHeader &h) { h.codec = CODEC_ZSTD + 1; }, false},
+        {2, "codec", [](BlockHeader &h) { h.codec = 9; }, false},
         {3, "flags", [](BlockHeader &h) { h.flags = 1; }, false},
         {4, "raw_length", [](BlockHeader &h) { h.raw_length -= 1408; }, false},
         {5, "image one byte past the block", [&](BlockHeader &h) { h.compressed_length = static_cast<uint32_t>(g.ByteLength(5) - BLOCK_HEADER_BYTES + 1); }, false},
         {6, "64 + compressed_length wraps in 32 bits", [](BlockHeader &h) { h.compressed_length = UINT32_MAX - 15; }, false},
-        // The payload and raw length are intact here, so decoding the whole range still yields the right rows; it is the row count that is wrong.
-        {8, "row_count", [](BlockHeader &h) { h.row_count += 1; }, true},
+        // The payload and raw length are intact here; it is the row count that is wrong, which the decoder refuses too.
+        {8, "row_count", [](BlockHeader &h) { h.row_count += 1; }, false},
     };
     for (const Case &c : cases) write_image(c.block, c.mutate);
     write_image(9, [](BlockHeader &) {});   // control: a plausible image
@@ -440,7 +462,7 @@ TEST_F(FreezeMapFiles, RebuildTreatsAnImpossibleHeaderAsADamagedFrozenBlock) {
         std::string bytes(g.ByteLength(c.block), '\0');
         ASSERT_EQ(pread(fd, bytes.data(), bytes.size(), static_cast<off_t>(g.ByteOffset(c.block))), static_cast<ssize_t>(bytes.size()));
         std::string out(g.ByteLength(c.block), '\0');
-        const DecodeStatus status = DecodeBlock(bytes.data(), map->FrozenLength(c.block), static_cast<uint32_t>(g.ByteLength(c.block)), out.data());
+        const DecodeStatus status = DecodeBlock(bytes.data(), map->FrozenLength(c.block), static_cast<uint32_t>(g.ByteLength(c.block)), static_cast<uint32_t>(g.RowCount(c.block)), out.data());
         if (!c.decodable) {
             EXPECT_EQ(status, DecodeStatus::kCorrupt) << c.what;
         }

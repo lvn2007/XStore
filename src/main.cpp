@@ -2,6 +2,7 @@
 #include "include/XStore/XStore.h"
 #include "include/XStore/XStore_ChunkPool.h"
 #include "include/XStore/XStore_DirLock.h"
+#include "include/XStore/XStore_FrozenFile.h"
 #include "include/XStore/XStore_PreadPool.h"
 #include "include/XStore/XStore_SysStats.h"
 #include "include/XStore/XStore_WalCheckpoint.h"
@@ -272,6 +273,18 @@ int main(int argc, char *argv[]) {
             walring::SetDefaultRingBytesForTests(static_cast<uint64_t>(mb) << 20);   // the process-wide default, despite the name
             spdlog::info("[CONFIG] - XSTORE_WAL_RING_MB = {} MiB for newly created rings", mb);
         }
+    }
+
+    // XSTORE_FREEZE_MIN_SAVING: the percent of a block a frozen image must save (digits only, 5..90). Anything else stops the start.
+    if (const char *v = std::getenv("XSTORE_FREEZE_MIN_SAVING"); v != nullptr) {
+        unsigned percent = 0;
+        if (!walring::ParseMsKnob(v, percent) || percent < 5 || percent > 90) {
+            spdlog::error("[CONFIG] - XSTORE_FREEZE_MIN_SAVING=\"{}\": expected an integer 5..90 (percent)", v);
+            spdlog::default_logger()->flush();
+            exit(1);
+        }
+        xstore::frozen::SetMinSavingPercent(percent);
+        spdlog::info("[CONFIG] - XSTORE_FREEZE_MIN_SAVING = {} %", percent);
     }
 
     // Bootstrap XStore instance: its constructor is what actually starts

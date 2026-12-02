@@ -31,6 +31,9 @@ namespace {
 
 constexpr size_t PAGE_BYTES = 4096;
 
+std::atomic<unsigned> min_saving_percent{XStoreTunables::FREEZE_MIN_SAVING_PERCENT};
+std::atomic<uint8_t> offered_methods{ALL_METHODS};
+
 std::function<void(Step)> &Hook() {
     static std::function<void(Step)> hook;
     return hook;
@@ -458,7 +461,7 @@ BlockRead ReadImage(int fd, const FreezeMap &map, uint64_t block, std::string &i
 
 BlockRead DecodeImage(const FreezeMap &map, uint64_t block, const std::string &image, std::string &raw) {
     raw.resize(static_cast<size_t>(map.geometry().ByteLength(block)));
-    switch (DecodeBlock(image.data(), image.size(), static_cast<uint32_t>(raw.size()), raw.data())) {
+    switch (DecodeBlock(image.data(), image.size(), static_cast<uint32_t>(raw.size()), static_cast<uint32_t>(map.geometry().RowCount(block)), raw.data())) {
         case DecodeStatus::kOk: return BlockRead::kOk;
         case DecodeStatus::kNoMemory: errno = ENOMEM; return BlockRead::kFailed;
         case DecodeStatus::kNotFrozen: ReportDamaged(map, block, "no image where the map has one"); return BlockRead::kDamaged;
@@ -509,6 +512,33 @@ uint64_t NextBlockWithData(int fd, const FreezeMap &map, uint64_t block) {
     return std::max(block, g.BlockOfRow(static_cast<uint64_t>(data) / g.row_length));
 }
 
+void SetMinSavingPercent(unsigned percent) { min_saving_percent.store(percent, std::memory_order_relaxed); }
+void SetOfferedMethodsForTests(uint8_t methods) { offered_methods.store(methods, std::memory_order_relaxed); }
+uint8_t OfferedMethods() { return offered_methods.load(std::memory_order_relaxed); }
+
+double DefaultMinRatio() { return 100.0 / (100.0 - static_cast<double>(min_saving_percent.load(std::memory_order_relaxed))); }
+
+bool ChooseImage(const std::string &raw, uint32_t row_count, uint64_t sequence, const Options &options, std::string &image, Method &method) {
+    MethodChooser *chooser = options.chooser;
+    const bool sample = chooser == nullptr || chooser->encoded % XStoreTunables::FREEZE_SAMPLE_EVERY == 0;
+    std::string trial;
+    bool found = false;
+    for (const Method candidate : METHODS) {
+        if ((options.methods & MethodBit(candidate)) == 0 || (!sample && candidate != chooser->current)) continue;
+        if (!EncodeBlock(candidate, raw.data(), static_cast<uint32_t>(raw.size()), row_count, sequence, options.columns, trial)) continue;
+        if (!found || trial.size() < image.size()) {
+            image.swap(trial);
+            method = candidate;
+            found = true;
+        }
+    }
+    if (chooser != nullptr) {
+        ++chooser->encoded;
+        if (sample && found) chooser->current = method;
+    }
+    return found;
+}
+
 FreezeResult FreezeBlock(int fd, FreezeMap &map, uint64_t block, const Options &options) {
     const Geometry &g = map.geometry();
     if (block >= map.block_count() || !g.Freezable(block, map.total_rows())) return FreezeResult::kNotFreezable;
@@ -524,12 +554,14 @@ FreezeResult FreezeBlock(int fd, FreezeMap &map, uint64_t block, const Options &
     if (std::all_of(raw.begin(), raw.end(), [](char c) { return c == 0; })) return FreezeResult::kNotCompressible;   // already free
     const uint64_t sequence = map.Sequence(block) + 1;
     std::string image;
-    if (!EncodeBlock(raw.data(), static_cast<uint32_t>(raw.size()), static_cast<uint32_t>(g.RowCount(block)), sequence, options.level, options.min_ratio, image)) {
+    Method method = Method::kZstdRows;
+    if (!ChooseImage(raw, static_cast<uint32_t>(g.RowCount(block)), sequence, options, image, method) ||
+        !ImageSavesEnough(image.size(), static_cast<uint32_t>(raw.size()), options.min_ratio)) {
         return FreezeResult::kNotCompressible;
     }
     // A self-check before the data file is touched: the image must decode to the rows it was made from.
     std::string check(raw.size(), '\0');
-    if (DecodeBlock(image.data(), image.size(), static_cast<uint32_t>(raw.size()), check.data()) != DecodeStatus::kOk || check != raw) return FreezeResult::kError;
+    if (DecodeBlock(image.data(), image.size(), static_cast<uint32_t>(raw.size()), static_cast<uint32_t>(g.RowCount(block)), check.data()) != DecodeStatus::kOk || check != raw) return FreezeResult::kError;
 
     if (!map.EnsureMarker()) return FreezeResult::kError;   // F2: before anything frozen reaches the disk
     const JournalWriteResult journaled = JournalWrite(map, Kind::kFreeze, block, sequence, image.data(), image.size());   // throws only with no whole record
@@ -558,7 +590,9 @@ FreezeResult FreezeBlock(int fd, FreezeMap &map, uint64_t block, const Options &
             return FreezeResult::kError;
         }
         Reached(Step::kDataSynced);
-        return Commit(map, Kind::kFreeze, block, static_cast<uint32_t>(image.size()), sequence) ? FreezeResult::kFrozen : FreezeResult::kError;
+        if (!Commit(map, Kind::kFreeze, block, static_cast<uint32_t>(image.size()), sequence)) return FreezeResult::kError;
+        if (options.chooser != nullptr) options.chooser->frozen_with = method;
+        return FreezeResult::kFrozen;
     } catch (const std::bad_alloc &) {
         // A block still listed raw that holds the image reads as absent in a failed file (RawListedBlockHoldsImage).
         FailStop(map, block, "freeze (out of memory after its journal record)", ENOMEM);
@@ -641,7 +675,8 @@ RecoveryResult RedoJournal(int fd, FreezeMap &map) {
         std::memcpy(&header, record.bytes.data(), sizeof header);
         std::string scratch(static_cast<size_t>(g.ByteLength(record.block)), '\0');
         fits = header.row_count == g.RowCount(record.block) &&
-               DecodeBlock(record.bytes.data(), record.bytes.size(), static_cast<uint32_t>(scratch.size()), scratch.data()) == DecodeStatus::kOk;
+               DecodeBlock(record.bytes.data(), record.bytes.size(), static_cast<uint32_t>(scratch.size()), static_cast<uint32_t>(g.RowCount(record.block)),
+                          scratch.data()) == DecodeStatus::kOk;
     }
     if (!fits) {
         spdlog::error("[FREEZE] - The journal record of {} (block {}, {} bytes, layout {} x {}) does not belong to the file; it is kept", map.data_path(),
@@ -783,7 +818,7 @@ const char *MaterializeRows(const FreezeMap &map, const char *mapped_base, uint6
             const bool length_ok = image_length >= BLOCK_HEADER_BYTES && image_length <= g.ByteLength(block);
             const DecodeStatus status = !length_ok ? DecodeStatus::kCorrupt
                                                    : DecodeBlock(mapped_base + g.ByteOffset(block), static_cast<size_t>(image_length),
-                                                                 static_cast<uint32_t>(g.ByteLength(block)), target);
+                                                                 static_cast<uint32_t>(g.ByteLength(block)), static_cast<uint32_t>(g.RowCount(block)), target);
             if (status == DecodeStatus::kNoMemory) throw std::bad_alloc();   // a failure, never absent rows
             if (status != DecodeStatus::kOk) {
                 ReportDamaged(map, block, !length_ok ? "image length out of bounds" : "image corrupt");

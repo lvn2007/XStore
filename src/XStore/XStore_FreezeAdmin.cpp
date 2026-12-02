@@ -4,13 +4,17 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
+#include <optional>
 
 #include <spdlog/spdlog.h>
 
 #include "include/XStore/XStore.h"
 #include "include/XStore/XStore_Internal.h"
+#include "include/XStore/XStore_FrozenColumns.h"
 #include "include/XStore/XStore_FrozenFile.h"
+#include "include/XStore/XStore_RowLayout.h"
 
 namespace {
 
@@ -41,6 +45,16 @@ XStore_Proto::Freeze_REP XStore::FreezeDatabase(std::string_view db_name_view, u
         return reply("[WARNING] ", "an index widening is pending; try again when it has finished");
     }
     const uint16_t row_length = static_cast<uint16_t>(cfg_struct.rowlength());
+    std::string layout_error;
+    const std::optional<xstore::layout::RowLayout> row_layout = xstore::layout::RowLayout::Make(
+        xstore::layout::RowLayout::SchemaFromProto(cfg_struct.schema()), static_cast<size_t>(row_length), &layout_error);
+    std::optional<xstore::frozen::ColumnLayout> columns;
+    if (row_layout) {
+        columns = xstore::frozen::ColumnsOf(*row_layout);
+    } else {
+        spdlog::warn("[FREEZE] [DB: {}] - No column method: {}", db_name, layout_error);
+    }
+    std::array<uint64_t, xstore::frozen::METHOD_COUNT> by_method{};
     std::vector<uint32_t> years;
     std::error_code ec;
     for (std::filesystem::directory_iterator it(db_base_path, ec), end; !ec && it != end; it.increment(ec)) {
@@ -85,6 +99,11 @@ XStore_Proto::Freeze_REP XStore::FreezeDatabase(std::string_view db_name_view, u
             rep.set_diskbytesbefore(rep.diskbytesbefore() + DiskBytesOf(path));
             map = xstore::frozen::FreezeRegistry::Instance().GetOrCreate(path, row_length, file_rows);
         }
+        xstore::frozen::MethodChooser chooser;
+        xstore::frozen::Options options;
+        options.columns = columns ? &*columns : nullptr;
+        options.chooser = &chooser;
+        options.methods = xstore::frozen::OfferedMethods();
         bool abort_year = map->retired() || map->failed() || !xstore::frozen::LayoutMatches(*map, row_length);
         for (uint64_t block = 0; !abort_year && block < map->block_count() && (max_blocks == 0 || changed < max_blocks); ++block) {
             // A year file is sparse (a few MB of rows in a multi-GB file): skip the blocks that are wholly holes. A frozen block's image is data, so
@@ -107,8 +126,11 @@ XStore_Proto::Freeze_REP XStore::FreezeDatabase(std::string_view db_name_view, u
                     abort_year = map->failed();
                 }
             } else {
-                switch (xstore::frozen::FreezeBlock(*fd_handle, *map, block)) {
-                    case xstore::frozen::FreezeResult::kFrozen: ++changed; break;
+                switch (xstore::frozen::FreezeBlock(*fd_handle, *map, block, options)) {
+                    case xstore::frozen::FreezeResult::kFrozen:
+                        ++changed;
+                        ++by_method[static_cast<size_t>(chooser.frozen_with) - 1];
+                        break;
                     case xstore::frozen::FreezeResult::kAlreadyFrozen: break;
                     case xstore::frozen::FreezeResult::kRetired: abort_year = true; break;
                     case xstore::frozen::FreezeResult::kNotFreezable:
@@ -123,7 +145,14 @@ XStore_Proto::Freeze_REP XStore::FreezeDatabase(std::string_view db_name_view, u
         if (abort_year) abort_note(year);
         rep.set_diskbytesafter(rep.diskbytesafter() + DiskBytesOf(path));
     }
-    const std::string counts = fmt::format("{} {} block(s), {} skipped (not freezable or not compressible), {} failed", verb, changed, skipped, failed);
+    std::string methods;
+    for (const xstore::frozen::Method method : xstore::frozen::METHODS) {
+        const uint64_t blocks = by_method[static_cast<size_t>(method) - 1];
+        if (blocks != 0) methods += fmt::format("{}{} {}", methods.empty() ? " (" : ", ", xstore::frozen::MethodName(method), blocks);
+    }
+    if (!methods.empty()) methods += ")";
+    const std::string counts =
+        fmt::format("{} {} block(s){}, {} skipped (not freezable or not compressible), {} failed", verb, changed, methods, skipped, failed);
     if (failed != 0) {
         return reply("[ERROR] ", fmt::format("{}; see the server log{}", counts,
                                              aborted.empty() ? "" : fmt::format("; year(s) {} not finished", aborted)));

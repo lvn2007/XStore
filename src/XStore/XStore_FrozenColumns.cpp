@@ -1,0 +1,633 @@
+#include "include/XStore/XStore_FrozenColumns.h"
+
+#include "include/XStore/XStore_Tunables.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace xstore::frozen::columns {
+namespace {
+
+__extension__ typedef unsigned __int128 Uint128;
+
+constexpr double POWERS_OF_TEN[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14};
+constexpr unsigned MAX_EXPONENT = 14;
+constexpr size_t MAX_DICTIONARY = 4096;
+constexpr unsigned MAX_DICTIONARY_BITS = 12;
+constexpr size_t DECIMAL_HEADER = 12;   // exponent, bits, u16 exceptions, u64 base
+constexpr size_t INTEGER_HEADER = 9;    // bits, u64 base
+
+constexpr uint64_t Mask(unsigned bits) { return bits >= 64 ? ~uint64_t{0} : (uint64_t{1} << bits) - 1; }
+constexpr size_t PackedBytes(size_t count, unsigned bits) { return (count * bits + 7) / 8; }
+// A two's-complement difference as an unsigned number that is small when the difference is small, either way.
+constexpr uint64_t Zigzag(uint64_t difference) { return (difference << 1) ^ (0 - (difference >> 63)); }
+constexpr uint64_t Unzigzag(uint64_t packed) { return (packed >> 1) ^ (0 - (packed & 1)); }
+
+template <class T>
+void Put(std::string &out, T value) { out.append(reinterpret_cast<const char *>(&value), sizeof value); }
+void PutValue(std::string &out, uint64_t value, unsigned width) { out.append(reinterpret_cast<const char *>(&value), width); }   // little-endian
+template <class T>
+T Take(const char *data) {
+    T value;
+    std::memcpy(&value, data, sizeof value);
+    return value;
+}
+uint64_t TakeValue(const char *data, unsigned width) {
+    uint64_t value = 0;
+    std::memcpy(&value, data, width);
+    return value;
+}
+
+void AppendPacked(std::string &out, std::span<const uint64_t> values, unsigned bits) {
+    const size_t at = out.size();
+    out.resize(at + PackedBytes(values.size(), bits), '\0');
+    if (bits == 0) return;
+    for (size_t i = 0; i < values.size(); ++i) {
+        const size_t bit = i * bits;
+        const unsigned shift = static_cast<unsigned>(bit & 7);
+        const Uint128 word = static_cast<Uint128>(values[i] & Mask(bits)) << shift;
+        const size_t touched = (shift + bits + 7) / 8;
+        char *byte = out.data() + at + (bit >> 3);
+        for (size_t k = 0; k < touched; ++k) byte[k] = static_cast<char>(static_cast<uint8_t>(byte[k]) | static_cast<uint8_t>(word >> (8 * k)));
+    }
+}
+
+// Calls sink(i, value) in order for the `count` values packed at data (exactly PackedBytes(count, bits) bytes); never reads past them. Values of up
+// to 56 bits, with the 7-bit shift, fit one 64-bit load; wider ones and the last few take the bounded 128-bit path. sink is taken by value, so that
+// the state it carries stays in registers although it writes through char pointers.
+template <class Sink>
+void Unpack(const char *data, size_t count, unsigned bits, Sink sink) {
+    const size_t size = PackedBytes(count, bits);
+    size_t i = 0;
+    if (bits != 0 && bits <= 56 && size >= sizeof(uint64_t)) {
+        const size_t fast = std::min(count, ((size - sizeof(uint64_t)) * 8) / bits + 1);
+        const uint64_t mask = Mask(bits);
+        for (; i < fast; ++i) {
+            const size_t bit = i * bits;
+            uint64_t word;
+            std::memcpy(&word, data + (bit >> 3), sizeof word);
+            sink(i, (word >> (bit & 7)) & mask);
+        }
+    }
+    for (; i < count; ++i) {
+        const size_t bit = i * bits, byte = bit >> 3;
+        Uint128 word = 0;
+        if (bits != 0) std::memcpy(&word, data + byte, std::min(sizeof word, size - byte));
+        sink(i, static_cast<uint64_t>(word >> (bit & 7)) & Mask(bits));
+    }
+}
+
+void EncodeRaw(std::span<const uint64_t> values, unsigned width, std::string &out) {
+    out.resize(values.size() * width);
+    for (size_t i = 0; i < values.size(); ++i) std::memcpy(out.data() + i * width, &values[i], width);
+}
+
+bool EncodeRunLength(std::span<const uint64_t> values, unsigned width, std::string &out) {
+    std::vector<uint16_t> ends;
+    std::vector<uint64_t> kept;
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (i != 0 && values[i] == values[i - 1]) continue;
+        if (i != 0) ends.push_back(static_cast<uint16_t>(i));
+        kept.push_back(values[i]);
+        if (kept.size() * (2 + width) >= values.size() * width) return false;
+    }
+    ends.push_back(static_cast<uint16_t>(values.size()));
+    out.clear();
+    Put(out, static_cast<uint16_t>(kept.size()));
+    for (const uint16_t end : ends) Put(out, end);
+    for (const uint64_t value : kept) PutValue(out, value, width);
+    return true;
+}
+
+bool EncodeDictionary(std::span<const uint64_t> values, unsigned width, std::string &out) {
+    std::vector<uint64_t> entries(values.begin(), values.end());
+    std::sort(entries.begin(), entries.end());
+    entries.erase(std::unique(entries.begin(), entries.end()), entries.end());
+    if (entries.size() > MAX_DICTIONARY || entries.size() * 2 > values.size()) return false;
+    const unsigned bits = static_cast<unsigned>(std::bit_width(entries.size() - 1));
+    std::vector<uint64_t> indices(values.size());
+    for (size_t i = 0; i < values.size(); ++i) {
+        indices[i] = static_cast<uint64_t>(std::lower_bound(entries.begin(), entries.end(), values[i]) - entries.begin());
+    }
+    out.clear();
+    Put(out, static_cast<uint16_t>(entries.size()));
+    Put(out, static_cast<uint8_t>(bits));
+    for (const uint64_t entry : entries) PutValue(out, entry, width);
+    AppendPacked(out, indices, bits);
+    return true;
+}
+
+// Frame of reference (offsets from the smallest value) or differences between neighbors; returns the width in bits and the base.
+unsigned Reduce(std::span<const uint64_t> values, bool delta, std::vector<uint64_t> &packed, uint64_t &base) {
+    packed.resize(values.size());
+    uint64_t top = 0;
+    if (delta) {
+        base = values[0];
+        packed[0] = 0;
+        for (size_t i = 1; i < values.size(); ++i) {
+            packed[i] = Zigzag(values[i] - values[i - 1]);
+            top = std::max(top, packed[i]);
+        }
+    } else {
+        int64_t low = static_cast<int64_t>(values[0]);
+        for (const uint64_t value : values) low = std::min(low, static_cast<int64_t>(value));
+        base = static_cast<uint64_t>(low);
+        for (size_t i = 0; i < values.size(); ++i) {
+            packed[i] = values[i] - base;
+            top = std::max(top, packed[i]);
+        }
+    }
+    return static_cast<unsigned>(std::bit_width(top));
+}
+
+void EncodeInteger(std::span<const uint64_t> values, bool delta, std::string &out) {
+    std::vector<uint64_t> packed;
+    uint64_t base = 0;
+    const unsigned bits = Reduce(values, delta, packed, base);
+    out.clear();
+    Put(out, static_cast<uint8_t>(bits));
+    Put(out, base);
+    AppendPacked(out, packed, bits);
+}
+
+// Whether the double with these bits is integer / scale exactly (NaN, infinities and -0.0 are not).
+bool AsDecimal(uint64_t bits, double scale, int64_t &integer) {
+    const double scaled = std::bit_cast<double>(bits) * scale;
+    if (!(std::fabs(scaled) < 4.0e18)) return false;
+    integer = std::llround(scaled);
+    return std::bit_cast<uint64_t>(static_cast<double>(integer) / scale) == bits;
+}
+
+// The decimal form of a stream: the exponent, each value as a scaled integer, and the positions that have none. False: more than 1/8 have none.
+bool ScaleDecimals(std::span<const uint64_t> values, unsigned &exponent, std::vector<uint64_t> &integers, std::vector<uint16_t> &exceptions) {
+    const size_t limit = values.size() / 8;
+    size_t best = values.size() + 1;
+    for (unsigned e = 0; e <= MAX_EXPONENT && best != 0; ++e) {
+        size_t missed = 0;
+        int64_t ignored = 0;
+        for (size_t i = 0; i < values.size() && missed <= limit; ++i) missed += AsDecimal(values[i], POWERS_OF_TEN[e], ignored) ? 0u : 1u;
+        if (missed < best) {
+            best = missed;
+            exponent = e;
+        }
+    }
+    if (best > limit) return false;
+    const double scale = POWERS_OF_TEN[exponent];
+    int64_t previous = 0;
+    for (const uint64_t value : values) {
+        if (AsDecimal(value, scale, previous)) break;
+    }
+    integers.resize(values.size());
+    exceptions.clear();
+    for (size_t i = 0; i < values.size(); ++i) {   // an exception repeats its neighbor, so it costs no extra bits
+        int64_t integer = 0;
+        if (AsDecimal(values[i], scale, integer)) previous = integer; else exceptions.push_back(static_cast<uint16_t>(i));
+        integers[i] = static_cast<uint64_t>(previous);
+    }
+    return true;
+}
+
+void EncodeDecimal(std::span<const uint64_t> values, unsigned exponent, std::span<const uint64_t> integers, std::span<const uint16_t> exceptions,
+                   bool delta, std::string &out) {
+    std::vector<uint64_t> packed;
+    uint64_t base = 0;
+    const unsigned bits = Reduce(integers, delta, packed, base);
+    out.clear();
+    Put(out, static_cast<uint8_t>(exponent));
+    Put(out, static_cast<uint8_t>(bits));
+    Put(out, static_cast<uint16_t>(exceptions.size()));
+    Put(out, base);
+    AppendPacked(out, packed, bits);
+    for (const uint16_t position : exceptions) Put(out, position);
+    for (const uint16_t position : exceptions) Put(out, values[position]);
+}
+
+// Where decoded values go: a uint64 array, or the low Width bytes of each into cells `stride` apart.
+struct ArrayStore {
+    uint64_t *values;
+    void operator()(size_t i, uint64_t value) const { values[i] = value; }
+};
+template <unsigned Width>
+struct CellStore {
+    char *first;
+    size_t stride;
+    void operator()(size_t i, uint64_t value) const { std::memcpy(first + i * stride, &value, Width); }
+};
+
+template <class Store>
+bool DecodeRunLength(std::string_view data, unsigned width, size_t count, Store store) {
+    if (data.size() < 2) return false;
+    const size_t runs = Take<uint16_t>(data.data());
+    if (runs == 0 || data.size() != 2 + runs * (2 + width)) return false;
+    const char *ends = data.data() + 2, *kept = ends + 2 * runs;
+    size_t from = 0;
+    for (size_t r = 0; r < runs; ++r) {
+        const size_t to = Take<uint16_t>(ends + 2 * r);
+        if (to <= from || to > count) return false;
+        const uint64_t value = TakeValue(kept + r * width, width);
+        for (size_t i = from; i < to; ++i) store(i, value);
+        from = to;
+    }
+    return from == count;
+}
+
+template <class Store>
+bool DecodeDictionary(std::string_view data, unsigned width, size_t count, Store store) {
+    if (data.size() < 3) return false;
+    const size_t entries = Take<uint16_t>(data.data());
+    const unsigned bits = static_cast<uint8_t>(data[2]);
+    if (entries == 0 || entries > MAX_DICTIONARY || bits > MAX_DICTIONARY_BITS || data.size() != 3 + entries * width + PackedBytes(count, bits)) {
+        return false;
+    }
+    const char *table = data.data() + 3;
+    bool valid = true;
+    Unpack(table + entries * width, count, bits, [&valid, table, entries, width, store](size_t i, uint64_t index) {
+        if (index < entries) store(i, TakeValue(table + index * width, width)); else valid = false;
+    });
+    return valid;
+}
+
+template <class Store>
+bool DecodeInteger(std::string_view data, bool delta, size_t count, Store store) {
+    if (data.size() < INTEGER_HEADER) return false;
+    const unsigned bits = static_cast<uint8_t>(data[0]);
+    if (bits > 64 || data.size() != INTEGER_HEADER + PackedBytes(count, bits)) return false;
+    const uint64_t base = Take<uint64_t>(data.data() + 1);
+    const char *packed = data.data() + INTEGER_HEADER;
+    if (delta) {
+        Unpack(packed, count, bits, [current = base, store](size_t i, uint64_t v) mutable {
+            current += Unzigzag(v);
+            store(i, current);
+        });
+    } else {
+        Unpack(packed, count, bits, [base, store](size_t i, uint64_t v) { store(i, base + v); });
+    }
+    return true;
+}
+
+template <class Store>
+bool DecodeDecimal(std::string_view data, bool delta, size_t count, Store store) {
+    if (data.size() < DECIMAL_HEADER) return false;
+    const unsigned exponent = static_cast<uint8_t>(data[0]), bits = static_cast<uint8_t>(data[1]);
+    const size_t exceptions = Take<uint16_t>(data.data() + 2);
+    if (exponent > MAX_EXPONENT || bits > 64 || exceptions > count || data.size() != DECIMAL_HEADER + PackedBytes(count, bits) + exceptions * 10) {
+        return false;
+    }
+    const uint64_t base = Take<uint64_t>(data.data() + 4);
+    const double scale = POWERS_OF_TEN[exponent];
+    const auto as_bits = [scale](uint64_t integer) { return std::bit_cast<uint64_t>(static_cast<double>(static_cast<int64_t>(integer)) / scale); };
+    const char *packed = data.data() + DECIMAL_HEADER;
+    if (delta) {
+        Unpack(packed, count, bits, [current = base, as_bits, store](size_t i, uint64_t v) mutable {
+            current += Unzigzag(v);
+            store(i, as_bits(current));
+        });
+    } else {
+        Unpack(packed, count, bits, [base, as_bits, store](size_t i, uint64_t v) { store(i, as_bits(base + v)); });
+    }
+    const char *positions = packed + PackedBytes(count, bits), *originals = positions + 2 * exceptions;
+    for (size_t k = 0; k < exceptions; ++k) {
+        const size_t position = Take<uint16_t>(positions + 2 * k);
+        if (position >= count) return false;
+        store(position, Take<uint64_t>(originals + 8 * k));
+    }
+    return true;
+}
+
+template <class Store>
+bool Decode(Encoding encoding, std::string_view data, unsigned width, size_t count, Store store) {
+    switch (encoding) {
+        case Encoding::kRaw:
+            if (data.size() != count * width) return false;
+            for (size_t i = 0; i < count; ++i) store(i, TakeValue(data.data() + i * width, width));
+            return true;
+        case Encoding::kConstant: {
+            if (data.size() != width) return false;
+            const uint64_t value = TakeValue(data.data(), width);
+            for (size_t i = 0; i < count; ++i) store(i, value);
+            return true;
+        }
+        case Encoding::kRunLength: return DecodeRunLength(data, width, count, store);
+        case Encoding::kDictionary: return DecodeDictionary(data, width, count, store);
+        case Encoding::kDecimalFor: return DecodeDecimal(data, false, count, store);
+        case Encoding::kDecimalDelta: return DecodeDecimal(data, true, count, store);
+        case Encoding::kIntegerFor: return DecodeInteger(data, false, count, store);
+        case Encoding::kIntegerDelta: return DecodeInteger(data, true, count, store);
+        case Encoding::kShuffledZstd: break;
+    }
+    return false;
+}
+
+}  // namespace
+
+Encoding EncodeStream(std::span<const uint64_t> values, unsigned width, std::string &out) {
+    if (std::all_of(values.begin(), values.end(), [&](uint64_t v) { return v == values[0]; })) {
+        out.clear();
+        PutValue(out, values[0], width);
+        return Encoding::kConstant;
+    }
+    EncodeRaw(values, width, out);
+    Encoding best = Encoding::kRaw;
+    if (width == 1) return best;
+    thread_local std::string trial;
+    const auto consider = [&](Encoding encoding) {
+        if (trial.size() < out.size()) {
+            out.swap(trial);
+            best = encoding;
+        }
+    };
+    if (EncodeRunLength(values, width, trial)) consider(Encoding::kRunLength);
+    if (EncodeDictionary(values, width, trial)) consider(Encoding::kDictionary);
+    if (width == 8) {
+        unsigned exponent = 0;
+        std::vector<uint64_t> integers;
+        std::vector<uint16_t> exceptions;
+        if (ScaleDecimals(values, exponent, integers, exceptions)) {
+            EncodeDecimal(values, exponent, integers, exceptions, false, trial);
+            consider(Encoding::kDecimalFor);
+            EncodeDecimal(values, exponent, integers, exceptions, true, trial);
+            consider(Encoding::kDecimalDelta);
+        }
+    }
+    EncodeInteger(values, false, trial);
+    consider(Encoding::kIntegerFor);
+    EncodeInteger(values, true, trial);
+    consider(Encoding::kIntegerDelta);
+    return best;
+}
+
+bool DecodeStream(Encoding encoding, std::string_view data, unsigned width, std::span<uint64_t> values) {
+    if (width != 1 && width != 2 && width != 4 && width != 8) return false;
+    return Decode(encoding, data, width, values.size(), ArrayStore{values.data()});
+}
+
+bool DecodeCells(Encoding encoding, std::string_view data, unsigned width, char *first, size_t stride, size_t count) {
+    switch (width) {
+        case 1: return Decode(encoding, data, 1, count, CellStore<1>{first, stride});
+        case 2: return Decode(encoding, data, 2, count, CellStore<2>{first, stride});
+        case 4: return Decode(encoding, data, 4, count, CellStore<4>{first, stride});
+        case 8: return Decode(encoding, data, 8, count, CellStore<8>{first, stride});
+        default: return false;
+    }
+}
+
+}  // namespace xstore::frozen::columns
+
+namespace xstore::frozen {
+namespace {
+
+using columns::Encoding;
+
+constexpr uint8_t FLAG_HOLES_SUBSTITUTED = 1;
+
+struct Stream {
+    size_t offset = 0;
+    unsigned width = 0;
+    bool is_signed = false;
+};
+
+bool ValidWidth(unsigned width) { return width == 1 || width == 2 || width == 4 || width == 8; }
+
+// Marks the cell's bytes; false when it leaves the slot or overlaps another.
+bool Claim(std::vector<bool> &used, size_t offset, size_t width) {
+    if (offset + width > used.size()) return false;
+    for (size_t i = offset; i < offset + width; ++i) {
+        if (used[i]) return false;
+        used[i] = true;
+    }
+    return true;
+}
+
+void PutVarint(std::string &out, uint64_t value) {
+    while (value >= 0x80) {
+        out.push_back(static_cast<char>((value & 0x7f) | 0x80));
+        value >>= 7;
+    }
+    out.push_back(static_cast<char>(value));
+}
+
+// A cursor over the payload that refuses to pass its end.
+struct Reader {
+    const char *data;
+    size_t size;
+    size_t at = 0;
+    template <class T>
+    bool Take(T &value) {
+        if (size - at < sizeof value) return false;
+        std::memcpy(&value, data + at, sizeof value);
+        at += sizeof value;
+        return true;
+    }
+    bool Varint(uint64_t &value) {
+        value = 0;
+        for (unsigned shift = 0; shift < 35; shift += 7) {
+            uint8_t byte = 0;
+            if (!Take(byte)) return false;
+            value |= static_cast<uint64_t>(byte & 0x7f) << shift;
+            if ((byte & 0x80) == 0) return true;
+        }
+        return false;
+    }
+};
+
+}  // namespace
+
+ColumnLayout ColumnsOf(const layout::RowLayout &rows) {
+    ColumnLayout out;
+    for (const layout::TypedColumn &t : rows.Typed()) {
+        if (t.cls == layout::Cls::kInline || !ValidWidth(t.width)) continue;
+        const bool is_signed = t.cls == layout::Cls::kI64 || t.cls == layout::Cls::kI32 || t.cls == layout::Cls::kI16 || t.cls == layout::Cls::kI8;
+        out.typed.push_back({static_cast<uint16_t>(t.offset), static_cast<uint8_t>(t.width), is_signed});
+    }
+    out.declared = static_cast<uint16_t>(rows.TypedColumns());
+    out.dynamic_start = static_cast<uint16_t>(rows.DynamicStart());
+    out.dynamic_capacity = static_cast<uint16_t>((rows.RowLength() - rows.DynamicStart()) / layout::RowLayout::DYNAMIC_CELL_BYTES);
+    return out;
+}
+
+bool EncodeColumns(const char *rows, uint32_t row_count, uint32_t row_length, const ColumnLayout &cells, std::string &out) {
+    if (row_count == 0 || row_count > COLUMNS_MAX_ROWS || row_length == 0 || row_length > UINT16_MAX) return false;
+    const size_t length = row_length;
+
+    // Dynamic columns: as many as the widest live row of this block has and the slot can hold.
+    size_t dynamic = 0;
+    bool clean_holes = true;
+    for (size_t r = 0; r < row_count; ++r) {
+        const char *slot = rows + r * length;
+        if (slot[0] == 0) {
+            clean_holes = clean_holes && std::all_of(slot, slot + length, [](char c) { return c == 0; });
+        } else if (length >= layout::RowLayout::HEADER_BYTES && static_cast<uint8_t>(slot[0]) == layout::RowLayout::MARKER) {
+            const size_t n = layout::RowLayout::ColumnCount(slot);
+            if (n > cells.declared) dynamic = std::max(dynamic, std::min<size_t>(n - cells.declared, cells.dynamic_capacity));
+        }
+    }
+
+    std::vector<bool> used(length, false);
+    std::vector<Stream> streams;
+    for (const ColumnCell &cell : cells.typed) {
+        if (!ValidWidth(cell.width) || !Claim(used, cell.offset, cell.width)) return false;
+        streams.push_back({cell.offset, cell.width, cell.is_signed});
+    }
+    for (size_t k = 0; k < dynamic; ++k) {
+        const size_t at = cells.dynamic_start + layout::RowLayout::DYNAMIC_CELL_BYTES * k;
+        if (!Claim(used, at, layout::RowLayout::DYNAMIC_CELL_BYTES)) return false;
+        streams.push_back({at, 1, false});
+        streams.push_back({at + 1, 8, false});
+    }
+    if (used[0]) clean_holes = false;   // the decoder knows a hole by byte 0, which must then come from the row itself (the rest stream)
+
+    // source[r]: the row whose cells row r is encoded with. A hole borrows the previous live row's (the first live row's before it).
+    std::vector<uint32_t> source(row_count);
+    uint32_t previous = 0;
+    if (clean_holes) {
+        while (previous + 1 < row_count && rows[previous * length] == 0) ++previous;
+    }
+    for (uint32_t r = 0; r < row_count; ++r) {
+        const bool hole = rows[r * length] == 0;
+        if (!hole) previous = r;
+        source[r] = clean_holes && hole ? previous : r;
+    }
+
+    std::string directory, data;
+    directory.push_back(static_cast<char>(clean_holes ? FLAG_HOLES_SUBSTITUTED : 0));
+    const auto put16 = [&directory](size_t value) {
+        const uint16_t v = static_cast<uint16_t>(value);
+        directory.append(reinterpret_cast<const char *>(&v), sizeof v);
+    };
+    put16(cells.typed.size());
+    for (const ColumnCell &cell : cells.typed) {
+        put16(cell.offset);
+        directory.push_back(static_cast<char>(cell.width));
+    }
+    put16(cells.dynamic_start);
+    put16(dynamic);
+
+    std::vector<uint64_t> values(row_count);
+    std::string stream;
+    for (const Stream &s : streams) {
+        const unsigned unused_bits = 64 - 8 * s.width;
+        for (size_t r = 0; r < row_count; ++r) {
+            uint64_t v = 0;
+            std::memcpy(&v, rows + source[r] * length + s.offset, s.width);
+            if (s.is_signed) v = static_cast<uint64_t>(static_cast<int64_t>(v << unused_bits) >> unused_bits);
+            values[r] = v;
+        }
+        const Encoding encoding = columns::EncodeStream(values, s.width, stream);
+        directory.push_back(static_cast<char>(encoding));
+        PutVarint(directory, stream.size());
+        data += stream;
+    }
+
+    // The rest stream: every byte no cell claims, from the row itself.
+    std::vector<size_t> rest;
+    for (size_t i = 0; i < length; ++i) {
+        if (!used[i]) rest.push_back(i);
+    }
+    std::string packed(rest.size() * row_count, '\0');
+    for (size_t r = 0; r < row_count; ++r) {
+        for (size_t j = 0; j < rest.size(); ++j) packed[r * rest.size() + j] = rows[r * length + rest[j]];
+    }
+    bool same = true;
+    for (size_t r = 1; r < row_count && same; ++r) same = std::memcmp(packed.data(), packed.data() + r * rest.size(), rest.size()) == 0;
+    stream.clear();
+    if (same) {
+        stream.assign(packed.data(), rest.size());
+    } else {
+        std::string planes(packed.size(), '\0');
+        detail::ShuffleBytes(packed.data(), row_count, rest.size(), planes.data());
+        if (!detail::AppendZstd(planes.data(), planes.size(), XStoreTunables::FREEZE_SHUFFLE_ZSTD_LEVEL, stream)) return false;
+    }
+    directory.push_back(static_cast<char>(same ? Encoding::kConstant : Encoding::kShuffledZstd));
+    PutVarint(directory, stream.size());
+    data += stream;
+
+    out += directory;
+    out += data;
+    return true;
+}
+
+DecodeStatus DecodeColumns(const char *payload, size_t size, uint32_t row_count, uint32_t row_length, char *rows) {
+    if (row_count == 0 || row_count > COLUMNS_MAX_ROWS || row_length == 0) return DecodeStatus::kCorrupt;
+    const size_t length = row_length;
+    Reader reader{payload, size};
+    uint8_t flags = 0;
+    uint16_t typed = 0;
+    if (!reader.Take(flags) || (flags & ~FLAG_HOLES_SUBSTITUTED) != 0 || !reader.Take(typed)) return DecodeStatus::kCorrupt;
+    std::vector<bool> used(length, false);
+    std::vector<Stream> streams;
+    for (size_t c = 0; c < typed; ++c) {
+        uint16_t offset = 0;
+        uint8_t width = 0;
+        if (!reader.Take(offset) || !reader.Take(width) || !ValidWidth(width) || !Claim(used, offset, width)) return DecodeStatus::kCorrupt;
+        streams.push_back({offset, width, false});
+    }
+    uint16_t dynamic_start = 0, dynamic = 0;
+    if (!reader.Take(dynamic_start) || !reader.Take(dynamic)) return DecodeStatus::kCorrupt;
+    for (size_t k = 0; k < dynamic; ++k) {
+        const size_t at = dynamic_start + layout::RowLayout::DYNAMIC_CELL_BYTES * k;
+        if (!Claim(used, at, layout::RowLayout::DYNAMIC_CELL_BYTES)) return DecodeStatus::kCorrupt;
+        streams.push_back({at, 1, false});
+        streams.push_back({at + 1, 8, false});
+    }
+    std::vector<std::pair<uint8_t, uint64_t>> entries(streams.size() + 1);   // encoding, length; the rest stream last
+    for (auto &[encoding, bytes] : entries) {
+        if (!reader.Take(encoding) || !reader.Varint(bytes) || encoding > static_cast<uint8_t>(Encoding::kShuffledZstd)) return DecodeStatus::kCorrupt;
+    }
+    uint64_t total = 0;
+    for (const auto &entry : entries) total += entry.second;
+    if (total != size - reader.at) return DecodeStatus::kCorrupt;
+
+    const char *data = payload + reader.at;
+    for (size_t i = 0; i < streams.size(); ++i) {
+        const Stream &s = streams[i];
+        const auto [encoding, bytes] = entries[i];
+        if (!columns::DecodeCells(static_cast<Encoding>(encoding), std::string_view(data, bytes), s.width, rows + s.offset, length, row_count)) {
+            return DecodeStatus::kCorrupt;
+        }
+        data += bytes;
+    }
+
+    // The rest stream goes back as runs of neighboring bytes: {offset in the slot, length}.
+    thread_local std::vector<std::pair<size_t, size_t>> runs;
+    runs.clear();
+    size_t rest = 0;
+    for (size_t i = 0; i < length; ++i) {
+        if (used[i]) continue;
+        if (runs.empty() || runs.back().first + runs.back().second != i) runs.emplace_back(i, 0);
+        ++runs.back().second;
+        ++rest;
+    }
+    const auto [encoding, bytes] = entries.back();
+    const char *packed = data;   // one row's rest bytes, or every row's
+    size_t step = 0;             // from one row's rest bytes to the next's
+    if (static_cast<Encoding>(encoding) == Encoding::kConstant) {
+        if (bytes != rest) return DecodeStatus::kCorrupt;
+    } else if (static_cast<Encoding>(encoding) == Encoding::kShuffledZstd) {
+        thread_local std::string planes, unpacked;
+        planes.resize(rest * row_count);
+        const DecodeStatus status = detail::Unzstd(data, bytes, planes.data(), planes.size());
+        if (status != DecodeStatus::kOk) return status;
+        unpacked.resize(planes.size());
+        detail::UnshuffleBytes(planes.data(), row_count, rest, unpacked.data());
+        packed = unpacked.data();
+        step = rest;
+    } else {
+        return DecodeStatus::kCorrupt;
+    }
+    size_t from = 0;
+    for (const auto &[offset, count] : runs) {
+        for (size_t r = 0; r < row_count; ++r) std::memcpy(rows + r * length + offset, packed + r * step + from, count);
+        from += count;
+    }
+    if ((flags & FLAG_HOLES_SUBSTITUTED) != 0) {
+        for (size_t r = 0; r < row_count; ++r) {
+            if (rows[r * length] == 0) std::memset(rows + r * length, 0, length);
+        }
+    }
+    return DecodeStatus::kOk;
+}
+
+}  // namespace xstore::frozen

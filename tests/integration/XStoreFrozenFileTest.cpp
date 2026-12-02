@@ -30,6 +30,7 @@
 #include "include/XStore/XStore_FrozenFile.h"
 #include "include/XStore/XStore_ScanLock.h"
 #include "include/XStore/XStore_WalCheckpoint.h"
+#include "XStoreFrozenTestSupport.h"
 #include "XStoreTestSupport.h"
 
 namespace {
@@ -45,6 +46,8 @@ constexpr auto NotRemoved = [] { return false; };   // LockThawed*'s removed() f
 class FrozenFileTest : public ::testing::Test {
 protected:
     void SetUp() override {
+        methods = xstore_frozen_test::MethodsFromEnvironment();
+        ASSERT_NE(methods, 0) << xstore_frozen_test::BAD_METHOD_MESSAGE;
         walring::Checkpointer::Instance().ClearPoisonForTests();
         scratch = std::make_unique<xstore_test::ScratchDir>("xstore_frozenfile");
         path = (fs::current_path() / "DataStore" / "2023.XSTORE").string();
@@ -77,6 +80,19 @@ protected:
         fd = -1;
         FreezeRegistry::Instance().Clear();
         walring::Checkpointer::Instance().ClearPoisonForTests();
+    }
+    // Hides xstore::frozen::FreezeBlock in the tests: a call without options freezes with XSTORE_TEST_FREEZE_METHOD. The column method gets
+    // every 8-byte word after the first as a cell (the rows written here vary in the first byte of such words).
+    FreezeResult FreezeBlock(int file, FreezeMap &target, uint64_t block) const {
+        ColumnLayout columns;
+        for (uint16_t at = 8; at + 8 <= target.geometry().row_length; at += 8) columns.typed.push_back({at, 8, false});
+        Options options;
+        options.methods = methods;
+        if (methods == MethodBit(Method::kColumns)) options.columns = &columns;
+        return xstore::frozen::FreezeBlock(file, target, block, options);
+    }
+    FreezeResult FreezeBlock(int file, FreezeMap &target, uint64_t block, const Options &options) const {
+        return xstore::frozen::FreezeBlock(file, target, block, options);
     }
     // A brand-new file, map and scratch directory (the crash tests run several scenarios in one test body). The old ScratchDir must be gone BEFORE
     // the new one is made: its destructor restores the working directory it saw at construction.
@@ -174,6 +190,7 @@ protected:
     uint64_t filled = 0;   // rows [0, filled) hold data, the rest are holes
     std::string snapshot;
     std::shared_ptr<FreezeMap> map;
+    uint8_t methods = ALL_METHODS;   // what a FreezeBlock call without options offers
 };
 
 TEST_F(FrozenFileTest, AFrozenBlockReadsBackAsTheRawRowsAndTakesLessDisk) {
@@ -328,6 +345,28 @@ TEST_F(FrozenFileTest, FreezingTwiceAndFreezingHolesOrBlocksOutsideTheFileAreHan
     const uint64_t hole_block = g.BlockOfRow(rows - 1);
     EXPECT_EQ(FreezeBlock(fd, *map, hole_block), FreezeResult::kNotCompressible) << "all-zero rows are already free: nothing to gain";
     EXPECT_EQ(FreezeBlock(fd, *map, g.BlockCountForRows(rows) + 5), FreezeResult::kNotFreezable);
+}
+
+TEST_F(FrozenFileTest, AChooserNamesOnlyAFrozenBlocksMethodAndAHoleBlockTakesNoSample) {
+    MethodChooser chooser;
+    chooser.frozen_with = Method::kColumns;   // not offered below: only a frozen block can replace it
+    Options options;
+    options.chooser = &chooser;
+    options.methods = MethodBit(Method::kShuffle);
+    EXPECT_EQ(FreezeBlock(fd, *map, Geometry::For(ROW_LENGTH).BlockOfRow(rows - 1), options), FreezeResult::kNotCompressible);
+    EXPECT_EQ(chooser.encoded, 0u) << "an all-zero block is not encoded: the next block is still the first sample";
+    EXPECT_EQ(chooser.frozen_with, Method::kColumns);
+
+    options.min_ratio = 1e9;   // encoded, and no image saves enough
+    EXPECT_EQ(FreezeBlock(fd, *map, 0, options), FreezeResult::kNotCompressible);
+    EXPECT_EQ(chooser.encoded, 1u);
+    EXPECT_EQ(chooser.current, Method::kShuffle);
+    EXPECT_EQ(chooser.frozen_with, Method::kColumns);
+
+    options.min_ratio = DefaultMinRatio();
+    EXPECT_EQ(FreezeBlock(fd, *map, 0, options), FreezeResult::kFrozen);
+    EXPECT_EQ(chooser.encoded, 2u);
+    EXPECT_EQ(chooser.frozen_with, Method::kShuffle);
 }
 
 TEST_F(FrozenFileTest, NextBlockWithDataSkipsTheHolesOfASparseFile) {
@@ -658,7 +697,9 @@ std::string Reseal(std::string image) {
 
 TEST_F(FrozenFileTest, AJournalRecordThatDoesNotBelongToTheFileIsRefusedWithoutTouchingIt) {
     SetStepHookForTests([&](Step step) { if (step == Step::kJournalWritten) throw CrashInjected{}; });
-    EXPECT_THROW((void)FreezeBlock(fd, *map, 1), CrashInjected);
+    Options rows_only;
+    rows_only.methods = MethodBit(Method::kZstdRows);   // the row-count case below needs a method whose decoder ignores the row count
+    EXPECT_THROW((void)FreezeBlock(fd, *map, 1, rows_only), CrashInjected);
     SetStepHookForTests({});
     const std::string good = JournalBytes();
     ASSERT_GT(good.size(), sizeof(TestJournalHeader) + BLOCK_HEADER_BYTES);
@@ -676,8 +717,8 @@ TEST_F(FrozenFileTest, AJournalRecordThatDoesNotBelongToTheFileIsRefusedWithoutT
     ASSERT_FALSE(g.Freezable(last, short_rows));
     ASSERT_GE(g.ByteLength(last), XStoreTunables::FREEZE_MIN_BLOCK_BYTES);
     std::string zero_image;
-    ASSERT_TRUE(EncodeBlock(std::string(g.ByteLength(last), '\0').data(), static_cast<uint32_t>(g.ByteLength(last)), static_cast<uint32_t>(g.RowCount(last)),
-                            1, 3, 1.5, zero_image));
+    ASSERT_TRUE(EncodeBlock(Method::kZstdRows, std::string(g.ByteLength(last), '\0').data(), static_cast<uint32_t>(g.ByteLength(last)), static_cast<uint32_t>(g.RowCount(last)),
+                            1, nullptr, zero_image));
     std::string wrong_rows = image;
     {
         BlockHeader h;
@@ -686,8 +727,9 @@ TEST_F(FrozenFileTest, AJournalRecordThatDoesNotBelongToTheFileIsRefusedWithoutT
         std::memcpy(wrong_rows.data(), &h, sizeof h);
         wrong_rows = Reseal(wrong_rows);
         std::string check(g.ByteLength(1), '\0');
-        ASSERT_EQ(DecodeBlock(wrong_rows.data(), wrong_rows.size(), static_cast<uint32_t>(check.size()), check.data()), DecodeStatus::kOk)
-            << "the decoder does not check the row count: only the recovery's own check refuses it";
+        ASSERT_EQ(DecodeBlock(wrong_rows.data(), wrong_rows.size(), static_cast<uint32_t>(check.size()), static_cast<uint32_t>(g.RowCount(1)), check.data()),
+                  DecodeStatus::kCorrupt)
+            << "the decoder refuses a row count that is not the block's";
     }
 
     // I2's decode half: the real image with one payload byte flipped, row count intact (only the decoder's CRC check refuses it).
@@ -700,8 +742,8 @@ TEST_F(FrozenFileTest, AJournalRecordThatDoesNotBelongToTheFileIsRefusedWithoutT
     ASSERT_LT(g.ByteLength(short_block), g.rows_per_part * ROW_LENGTH);
     ASSERT_LT(g.FirstRow(short_block) + g.RowCount(short_block), filled) << "the block holds rows";
     std::string long_image;
-    ASSERT_TRUE(EncodeBlock(snapshot.data() + g.ByteOffset(short_block), static_cast<uint32_t>(g.ByteLength(short_block)),
-                            static_cast<uint32_t>(g.RowCount(short_block)), 1, 3, 1.5, long_image));
+    ASSERT_TRUE(EncodeBlock(Method::kZstdRows, snapshot.data() + g.ByteOffset(short_block), static_cast<uint32_t>(g.ByteLength(short_block)),
+                            static_cast<uint32_t>(g.RowCount(short_block)), 1, nullptr, long_image));
     long_image.resize(g.ByteLength(short_block) + 1, 'z');
 
     // C1's row-length half: a record for this map's own geometry in every respect (a valid image of its block 1 at row length 1400, the row count),
@@ -709,8 +751,8 @@ TEST_F(FrozenFileTest, AJournalRecordThatDoesNotBelongToTheFileIsRefusedWithoutT
     constexpr uint16_t OTHER_LENGTH = ROW_LENGTH - 8;
     const Geometry other = Geometry::For(OTHER_LENGTH);
     std::string other_image;
-    ASSERT_TRUE(EncodeBlock(snapshot.data() + other.ByteOffset(1), static_cast<uint32_t>(other.ByteLength(1)), static_cast<uint32_t>(other.RowCount(1)), 1, 3,
-                            1.5, other_image));
+    ASSERT_TRUE(EncodeBlock(Method::kZstdRows, snapshot.data() + other.ByteOffset(1), static_cast<uint32_t>(other.ByteLength(1)), static_cast<uint32_t>(other.RowCount(1)), 1,
+                            nullptr, other_image));
 
     struct Case {
         const char *name;
@@ -1113,7 +1155,7 @@ TEST_F(FrozenFileTest, MaterializeRowsReadsADamagedOrHostileBlockAsAbsent) {
     BlockHeader hostile{};
     hostile.magic = BLOCK_MAGIC;
     hostile.version = BLOCK_VERSION;
-    hostile.codec = CODEC_ZSTD;
+    hostile.codec = static_cast<uint8_t>(Method::kZstdRows);
     hostile.raw_length = static_cast<uint32_t>(g.ByteLength(last));
     hostile.compressed_length = 0x7fff0000u;
     ASSERT_EQ(pwrite(fd, &hostile, sizeof hostile, static_cast<off_t>(g.ByteOffset(last))), static_cast<ssize_t>(sizeof hostile));

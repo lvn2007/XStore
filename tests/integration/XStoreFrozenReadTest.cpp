@@ -6,6 +6,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <tuple>
 
 #include "include/DataStructs/FileRangeLock.h"
 #include "include/XStore/XStore_FrozenBlock.h"
@@ -192,5 +193,68 @@ TEST_F(XStoreFrozenReadTest, TheCommandReportsFailedBlocksAsErrors) {
     EXPECT_GT(rep.blocksfailed(), 0u);
     EXPECT_NE(rep.status().find("[ERROR]"), std::string::npos) << rep.status();
 }
+
+}  // namespace
+
+namespace {
+
+class FrozenMethodTest : public xstore_frozen_test::XStoreFrozenFixture,
+                         public ::testing::WithParamInterface<std::tuple<xstore::frozen::Method, bool>> {
+protected:
+    bool Typed() const override { return std::get<1>(GetParam()); }
+    xstore::frozen::Method Chosen() const { return std::get<0>(GetParam()); }
+
+    // The bytes of the rows both databases were given.
+    std::string RowBytes() {
+        const TimeStruct ts(static_cast<std::time_t>(xstore_frozen_test::T0), XStore_Proto::SECOND);
+        const off_t offset = static_cast<off_t>((xstore_frozen_test::T0 - static_cast<unsigned long long>(ts.first_epoch)) * xstore_frozen_test::ROW_LENGTH);
+        std::string bytes(xstore_frozen_test::ROW_COUNT * xstore_frozen_test::ROW_LENGTH, '\0');
+        const int fd = open(YearFile("FROZENDB").c_str(), O_RDONLY);
+        EXPECT_GE(fd, 0);
+        EXPECT_EQ(pread(fd, bytes.data(), bytes.size(), offset), static_cast<ssize_t>(bytes.size()));
+        close(fd);
+        return bytes;
+    }
+};
+
+TEST_P(FrozenMethodTest, EveryReadAnswersAsOnRawDataAcrossARestartAndAThawRestoresTheBytes) {
+    xstore::frozen::SetOfferedMethodsForTests(xstore::frozen::MethodBit(Chosen()));
+    const std::string before = RowBytes();
+    const XStore_Proto::Freeze_REP rep = FreezeFrozenDb();
+    EXPECT_NE(rep.status().find(std::string("(") + xstore::frozen::MethodName(Chosen()) + " "), std::string::npos) << rep.status();
+    ExpectAllProbesEqual();
+    CrashAndRestartStore();
+    ExpectAllProbesEqual();
+    // A lost freeze map is rebuilt from the block headers: every method's header must be recognized.
+    ASSERT_TRUE(std::filesystem::remove(DbDir("FROZENDB") / (std::to_string(xstore_frozen_test::YEAR) + ".frz")));
+    CrashAndRestartStore();
+    ExpectAllProbesEqual();
+    const XStore_Proto::Freeze_REP thawed = store->FreezeDatabase("FROZENDB", 0, /*thaw=*/true, 0);
+    EXPECT_NE(thawed.status().find("[INFO]"), std::string::npos) << thawed.status();
+    EXPECT_TRUE(RowBytes() == before);
+}
+
+TEST_P(FrozenMethodTest, AJournalRecordOfThisMethodIsRedoneAtStart) {
+    xstore::frozen::SetOfferedMethodsForTests(xstore::frozen::MethodBit(Chosen()));
+    struct Crash {};
+    xstore::frozen::SetStepHookForTests([](xstore::frozen::Step step) {
+        if (step == xstore::frozen::Step::kJournalWritten) throw Crash{};
+    });
+    EXPECT_THROW((void)store->FreezeDatabase("FROZENDB", 0, /*thaw=*/false, 1), Crash);
+    xstore::frozen::SetStepHookForTests({});
+    CrashAndRestartStore();
+    const auto map = xstore::frozen::FreezeRegistry::Instance().Find(YearFile("FROZENDB"));
+    ASSERT_NE(map, nullptr);
+    EXPECT_EQ(map->FrozenCount(), 1u) << "the record was not redone";   // the data file was still raw: equal reads alone would not show it
+    ExpectAllProbesEqual();
+}
+
+INSTANTIATE_TEST_SUITE_P(Methods, FrozenMethodTest,
+                         ::testing::Combine(::testing::Values(xstore::frozen::Method::kZstdRows, xstore::frozen::Method::kShuffle,
+                                                              xstore::frozen::Method::kColumns),
+                                            ::testing::Bool()),
+                         [](const auto &info) {
+                             return std::string(xstore::frozen::MethodName(std::get<0>(info.param))) + (std::get<1>(info.param) ? "Typed" : "Dynamic");
+                         });
 
 }  // namespace
