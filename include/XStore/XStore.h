@@ -39,6 +39,8 @@
 #include "include/XStore/XStore_MemoryPool.h"
 #include "include/XStore/XStore_RowLayout.h"
 
+namespace xstore::scanlock { class ChunkRows; }
+
 // Length of msg header
 #define TRACE_LEN 8
 #define DEBUG_LEN 8
@@ -919,6 +921,7 @@ class XStore {
         // can positively rule out, never guesses. should_skip_block is
         // Cmp-specific (MIN checks entry.min_value, MAX checks
         // entry.max_value) so it's passed in rather than hardcoded here.
+        // rows hands out the rows of a block only when asked (ChunkRows::Rows), so a block the zone map answers is never advised or decoded.
         //
         // tracked_column_count is this DB's EffectiveTrackedColumnCount,
         // forwarded to GetOrOpenZoneMap so a read that happens to be the
@@ -929,7 +932,7 @@ class XStore {
         template <typename Cmp, typename PruneCheck>
         void ScanSegmentWithZoneMapPruning(const std::string &db_base_path, unsigned short year, const xstore::layout::RowLayout &layout,
                                             uint32_t tracked_column_count,
-                                            const char *rows_base, unsigned long long rows_to_process,
+                                            xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process,
                                             unsigned long long first_row_index, unsigned short column_idx,
                                             ValueStruct &best_value, XStore_Proto::FData &best_data,
                                             PruneCheck &&should_skip_block);
@@ -953,7 +956,7 @@ class XStore {
         // GetOrOpenZoneMap.
         void AccumulateSegmentWithZoneMapPushdown(const std::string &db_base_path, unsigned short year, const xstore::layout::RowLayout &layout,
                                                    uint32_t tracked_column_count,
-                                                   const char *rows_base, unsigned long long rows_to_process,
+                                                   xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process,
                                                    unsigned long long first_row_index, unsigned short column_idx,
                                                    double &sum_out, unsigned long long &valid_count_out,
                                                    double *sum_sq_out = nullptr);
@@ -989,7 +992,7 @@ class XStore {
         // callers pass a fresh false per segment.
         void ScanSegmentForExistence(const std::string &db_base_path, unsigned short year, const xstore::layout::RowLayout &layout,
                                       uint32_t tracked_column_count,
-                                      const char *rows_base, unsigned long long rows_to_process,
+                                      xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process,
                                       unsigned long long first_row_index, unsigned short column_idx,
                                       bool &found_out);
 
@@ -1016,7 +1019,7 @@ class XStore {
         // sequence of contributions.
         void ScanSegmentForOhlc(const std::string &db_base_path, unsigned short year, const xstore::layout::RowLayout &layout,
                                  uint32_t tracked_column_count,
-                                 const char *rows_base, unsigned long long rows_to_process,
+                                 xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process,
                                  unsigned long long first_row_index, unsigned short column_idx,
                                  double &open_out, bool &open_set_out,
                                  double &high_out, double &low_out, bool &high_low_set_out,

@@ -430,6 +430,7 @@ bool Commit(FreezeMap &map, Kind kind, uint64_t block, uint32_t image_length, ui
 
 // F4: every reader of a damaged block lands here: counted, and at most one line a minute for the whole process.
 std::atomic<uint64_t> damaged_block_reads{0};
+std::atomic<uint64_t> materialized_blocks{0};
 std::atomic<int64_t> last_damaged_log_ns{0};
 void ReportDamaged(const FreezeMap &map, uint64_t block, const char *why) {
     damaged_block_reads.fetch_add(1, std::memory_order_relaxed);
@@ -503,6 +504,8 @@ BlockRead ReadBlock(int fd, const FreezeMap &map, uint64_t block, std::string &r
 bool ReadBlockRaw(int fd, const FreezeMap &map, uint64_t block, std::string &raw) { return ReadBlock(fd, map, block, raw) == BlockRead::kOk; }
 
 uint64_t DamagedBlockReads() { return damaged_block_reads.load(std::memory_order_relaxed); }
+
+uint64_t MaterializedBlocksForTests() { return materialized_blocks.load(std::memory_order_relaxed); }
 
 uint64_t NextBlockWithData(int fd, const FreezeMap &map, uint64_t block) {
     if (block >= map.block_count()) return map.block_count();
@@ -794,10 +797,15 @@ ssize_t PreadRaw(int fd, const FreezeMap &map, void *buf, size_t len, off_t offs
 }
 
 const char *MaterializeRows(const FreezeMap &map, const char *mapped_base, uint64_t first_row, uint64_t rows, std::vector<char> &out) {
+    const size_t bytes = static_cast<size_t>(rows * map.geometry().row_length);
+    if (out.size() < bytes) out.resize(bytes);
+    return MaterializeRowsInto(map, mapped_base, first_row, rows, out.data());
+}
+
+const char *MaterializeRowsInto(const FreezeMap &map, const char *mapped_base, uint64_t first_row, uint64_t rows, char *dst_base) {
     const Geometry &g = map.geometry();
     const size_t row_length = g.row_length;
     const bool failed = map.failed();
-    if (out.size() < rows * row_length) out.resize(static_cast<size_t>(rows * row_length));
     thread_local std::vector<char> block_raw;   // a block cut by the range's ends; consumed before the next block, no callback in between
     const uint64_t end_row = first_row + rows;
     const uint64_t limit = rows == 0 ? 0 : g.BlockOfRow(end_row - 1) + 1;   // M4
@@ -805,7 +813,7 @@ const char *MaterializeRows(const FreezeMap &map, const char *mapped_base, uint6
     while (cursor < end_row) {
         const uint64_t block = g.BlockOfRow(cursor);
         const uint64_t first = g.FirstRow(block), block_stop = first + g.RowCount(block);
-        char *dst = out.data() + (cursor - first_row) * row_length;
+        char *dst = dst_base + (cursor - first_row) * row_length;
         if (map.IsFrozen(block)) {
             // At the range's ends the image lies partly outside the caller's READ lock: a freeze or thaw locks the whole block, so it is still stable.
             const uint64_t stop = std::min(block_stop, end_row);
@@ -816,6 +824,7 @@ const char *MaterializeRows(const FreezeMap &map, const char *mapped_base, uint6
             char *target = whole ? dst : block_raw.data();
             // F1: the length came from disk; a bad one would read past the block.
             const bool length_ok = image_length >= BLOCK_HEADER_BYTES && image_length <= g.ByteLength(block);
+            materialized_blocks.fetch_add(1, std::memory_order_relaxed);
             const DecodeStatus status = !length_ok ? DecodeStatus::kCorrupt
                                                    : DecodeBlock(mapped_base + g.ByteOffset(block), static_cast<size_t>(image_length),
                                                                  static_cast<uint32_t>(g.ByteLength(block)), static_cast<uint32_t>(g.RowCount(block)), target);
@@ -843,7 +852,7 @@ const char *MaterializeRows(const FreezeMap &map, const char *mapped_base, uint6
             cursor = stop;
         }
     }
-    return out.data();
+    return dst_base;
 }
 
 namespace detail {

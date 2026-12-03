@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <memory>
@@ -16,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include "include/DataStructs/FileRangeLock.h"
@@ -68,10 +70,20 @@ inline Config FromEnv() {
 }
 inline std::function<void(uint64_t)> &Hook() { static std::function<void(uint64_t)> h; return h; }
 inline std::atomic<uint64_t> &Relaunches() { static std::atomic<uint64_t> n{0}; return n; }
+inline std::atomic<uint64_t> &AdvisedBytes() { static std::atomic<uint64_t> n{0}; return n; }
+inline std::atomic<bool> &EagerRows() { static std::atomic<bool> on{false}; return on; }
+inline std::atomic<bool> &PoisonRows() { static std::atomic<bool> on{false}; return on; }
 }  // namespace detail
 
 // How many times a parallel row-emitting scan had to start new producers after all had retired (tests).
 inline uint64_t ProducerRelaunchesForTests() { return detail::Relaunches().load(); }
+// Bytes passed to madvise(WILLNEED) by scans since the process started (tests).
+inline uint64_t AdvisedBytesForTests() { return detail::AdvisedBytes().load(std::memory_order_relaxed); }
+// Tests: every chunk's rows are all requested before the body runs, as a scan did before the lazy handle. The reference side of the lazy-against-eager tests.
+inline void SetEagerRowsForTests(bool on) { detail::EagerRows().store(on, std::memory_order_relaxed); }
+// Tests: before the first request of a chunk that needs a decoded copy, the copy's buffer is filled with 0xA5, so a kernel that reads rows it did not
+// ask for reads garbage (otherwise zeros, or the previous chunk's rows: a silently wrong answer, which ASan does not see).
+inline void SetPoisonUnrequestedRowsForTests(bool on) { detail::PoisonRows().store(on, std::memory_order_relaxed); }
 
 inline Config Get() {
     static const bool initialised = (detail::Stored() = detail::FromEnv(), true);
@@ -175,48 +187,109 @@ void ForEachAdviseRange(const frozen::FreezeMap *map, uint64_t offset, uint64_t 
     if (raw_begin < end) advise(raw_begin, end - raw_begin);
 }
 
-// Runs body(rows_base, rows, row_offset) over the `region_length` bytes at `first_offset` of the mapped year file, each call
+// The rows of one scan chunk [offset, offset + rows * row_length) of the year file mapped at `mapped_base`, built and used only inside the chunk's READ
+// lock. Rows(first, count) (counted from the chunk's first row) advises that range and returns a pointer to its rows, valid until the body returns: a
+// pointer into the mapping, or, when a frozen block (or a failed file) lies in the range, a decoded copy at the range's own offset of `decoded`, the
+// scan's buffer. The buffer is sized for the whole chunk at the chunk's first copy, so a pointer handed out earlier stays valid. A kernel that prunes by
+// the zone map asks only for the blocks it scans; a block it never asks for is neither advised nor decoded. Rows not asked for are NOT readable in a
+// decoded chunk (zeros or the previous chunk's rows): see SetPoisonUnrequestedRowsForTests.
+// The layout refusal (F6) is made here, at the chunk, whether or not the body asks for rows: a scan that cannot read its rows throws.
+// The year row of a decoded range comes from the byte offset itself (M2), never from the caller's first_row_in_year, so the two cannot disagree.
+// ponytail: a repeated request decodes again (into the same bytes); no kernel asks twice. Add a decoded-bit per zone-map block if one ever does.
+class ChunkRows {
+public:
+    ChunkRows(const std::string &file_path, void *mapped_base, uint64_t offset, uint64_t rows, uint16_t row_length, std::vector<char> &decoded)
+        : mapped_(static_cast<char *>(mapped_base)), offset_(offset), rows_(rows), row_length_(row_length), decoded_(decoded),
+          map_(frozen::MapFor(file_path)) {
+        if (map_ && (map_->failed() || map_->FrozenCount() != 0) && !frozen::LayoutMatches(*map_, row_length)) {   // logs the full path; what() has the name only
+            throw std::runtime_error("scan refused: the freeze map of " + std::filesystem::path(file_path).filename().string() + " has another row length");
+        }
+    }
+    ChunkRows(const ChunkRows &) = delete;
+    ChunkRows &operator=(const ChunkRows &) = delete;
+
+    [[nodiscard]] uint64_t RowCount() const { return rows_; }
+
+    // Whether a request for these rows would be a decoded copy (a frozen block in it, or a failed file).
+    [[nodiscard]] bool AnyFrozen(uint64_t first, uint64_t count) const {
+        if (!map_ || (!map_->failed() && map_->FrozenCount() == 0)) return false;
+        const uint64_t year_row = offset_ / row_length_ + first;
+        return map_->failed() || map_->AnyFrozenInRows(year_row, year_row + count);
+    }
+
+    [[nodiscard]] const char *Rows(uint64_t first, uint64_t count) {
+        const uint64_t byte_offset = offset_ + first * row_length_;
+        if (count == 0) return mapped_ + byte_offset;
+        ForEachAdviseRange(map_.get(), byte_offset, count * row_length_, row_length_, PageSize(),
+                           [&](uint64_t begin, uint64_t length) { Advise(begin, length); });
+        if (!AnyFrozen(first, count)) return mapped_ + byte_offset;
+        const size_t chunk_bytes = static_cast<size_t>(rows_ * row_length_);
+        if (decoded_.size() < chunk_bytes) decoded_.resize(chunk_bytes);   // before any pointer into it is handed out for this chunk
+        if (!copy_started_) {
+            copy_started_ = true;
+            if (detail::PoisonRows().load(std::memory_order_relaxed)) std::memset(decoded_.data(), 0xA5, chunk_bytes);
+        }
+        char *dst = decoded_.data() + first * row_length_;
+        (void)frozen::MaterializeRowsInto(*map_, mapped_, offset_ / row_length_ + first, count, dst);
+        return dst;
+    }
+
+    [[nodiscard]] const char *All() { return Rows(0, rows_); }
+
+private:
+    static uint64_t PageSize() {
+        static const uint64_t page = static_cast<uint64_t>(sysconf(_SC_PAGE_SIZE));
+        return page;
+    }
+
+    void Advise(uint64_t offset, uint64_t length) const {
+        detail::AdvisedBytes().fetch_add(length, std::memory_order_relaxed);
+        char *span_start = mapped_ + offset;
+        const uintptr_t aligned_addr = reinterpret_cast<uintptr_t>(span_start) & ~static_cast<uintptr_t>(PageSize() - 1);
+        const size_t align_slop = reinterpret_cast<uintptr_t>(span_start) - aligned_addr;
+        madvise(reinterpret_cast<void *>(aligned_addr), length + align_slop, MADV_WILLNEED);
+    }
+
+    char *mapped_;
+    uint64_t offset_;
+    uint64_t rows_;
+    uint16_t row_length_;
+    std::vector<char> &decoded_;
+    std::shared_ptr<frozen::FreezeMap> map_;
+    bool copy_started_ = false;
+};
+
+namespace detail {
+// body(ChunkRows &, rows, row_offset) when the body takes the handle, else body(const char *, ...) with every row of the chunk.
+template <typename Body>
+bool CallBody(Body &body, ChunkRows &chunk, unsigned long long rows, unsigned long long row_offset) {
+    if (EagerRows().load(std::memory_order_relaxed)) (void)chunk.All();
+    if constexpr (std::is_invocable_v<Body &, ChunkRows &, unsigned long long, unsigned long long>) {
+        return body(chunk, rows, row_offset);
+    } else {
+        return body(chunk.All(), rows, row_offset);
+    }
+}
+}  // namespace detail
+
+// Runs body(rows, rows_count, row_offset) over the `region_length` bytes at `first_offset` of the mapped year file, each call
 // under a READ lock on its chunk only. row_offset is the first row of the call counted from the start of the region; the
 // calls are in order and together cover the region once. body returns false to stop the scan. after() runs after each
 // chunk's lock is released: the place to send output the chunk produced (a slow client must not hold a lock).
 // first_row_in_year places the chunk boundaries on multiples of the chunk's rows, which are whole zone-map blocks, so a
 // block-pruning kernel still sees whole blocks.
-// rows_base is valid only during the body call (a chunk that overlaps a frozen block is a decoded copy, reused by the next chunk).
+// The body takes a ChunkRows handle (rows asked for on demand, see above) or, as before, a `const char *` rows_base with every row of the chunk, valid
+// only during the body call (a chunk that overlaps a frozen block is a decoded copy, reused by the next chunk).
+// Cold-block compression: the handle is built INSIDE the chunk's READ lock, for every chunk: a freeze takes the WRITE lock of the whole block, so under
+// the lock a block's state cannot change, while a lookup made before the lock could miss a freeze that starts mid-scan (xstore::frozen::MapFor is
+// null, one relaxed load, unless some block in the process is frozen).
 template <typename Body, typename After>
 void ScanUnderReadLock(const std::string &file_path, void *mapped_base, unsigned long long first_offset,
                        unsigned long long region_length, uint16_t row_length, unsigned long long first_row_in_year,
                        Body &&body, After &&after) {
-    static const long PAGE_SIZE = sysconf(_SC_PAGE_SIZE);
-    const auto advise = [&](unsigned long long offset, unsigned long long length) {
-        char *span_start = static_cast<char *>(mapped_base) + offset;
-        uintptr_t aligned_addr = reinterpret_cast<uintptr_t>(span_start) & ~(static_cast<uintptr_t>(PAGE_SIZE) - 1);
-        size_t align_slop = reinterpret_cast<uintptr_t>(span_start) - aligned_addr;
-        madvise(reinterpret_cast<void *>(aligned_addr), length + align_slop, MADV_WILLNEED);
-    };
-    // Cold-block compression. The rows a kernel sees: the mapped bytes, exactly as before, unless a frozen block overlaps them (or the file is failed,
-    // XStore_FrozenFile.h), in which case a decoded copy (xstore::frozen::MapFor is null, one relaxed load, unless some block in the process is
-    // frozen). It is asked INSIDE the chunk's READ lock, for every chunk: a freeze takes the WRITE lock of the whole block, so under the lock a block's
-    // state cannot change, while a lookup made before the lock could miss a freeze that starts mid-scan. The whole chunk is decoded before the
-    // kernel's zone-map pruning runs (plan amendment D7, Stage 1; lazy per-block decode is Stage 2). `decoded` belongs to this scan, not to the
-    // thread: nothing is kept after the scan, and a body that scans again on this thread cannot overwrite the rows it is reading.
-    // The year row of the copy comes from the byte offset itself (M2), never from first_row_in_year, so the two cannot disagree. A map of another row
-    // length is refused (F6): a scan that cannot read its rows throws rather than hand a kernel a buffer of the wrong stride.
-    std::vector<char> decoded;   // allocates only on the first chunk that needs it
-    const auto needs_copy = [&](const std::shared_ptr<frozen::FreezeMap> &map, unsigned long long offset, unsigned long long rows) {
-        if (!map || (!map->failed() && map->FrozenCount() == 0)) return false;
-        // The layout first: the range test below counts rows in the map's row length, so with another stride it would look at other blocks.
-        if (!frozen::LayoutMatches(*map, row_length)) {   // logs the full path; what() carries the file's name only
-            throw std::runtime_error("scan refused: the freeze map of " + std::filesystem::path(file_path).filename().string() + " has another row length");
-        }
-        const unsigned long long year_row = offset / row_length;
-        return map->failed() || map->AnyFrozenInRows(year_row, year_row + rows);
-    };
-    const auto rows_at = [&](unsigned long long offset, unsigned long long rows) -> const char * {
-        if (const std::shared_ptr<frozen::FreezeMap> frozen_map = frozen::MapFor(file_path); needs_copy(frozen_map, offset, rows)) {
-            return frozen::MaterializeRows(*frozen_map, static_cast<const char *>(mapped_base), offset / row_length, rows, decoded);
-        }
-        return static_cast<const char *>(mapped_base) + offset;
-    };
+    // `decoded` belongs to this scan, not to the thread: nothing is kept after the scan, and a body that scans again on this thread cannot overwrite
+    // the rows it is reading. It allocates only when a chunk is asked for rows that hold a frozen block.
+    std::vector<char> decoded;
     uint64_t chunk_bytes = Get().chunk_bytes;
     const unsigned long long rows_total = region_length / row_length;
 
@@ -224,11 +297,10 @@ void ScanUnderReadLock(const std::string &file_path, void *mapped_base, unsigned
         bool done = false;
         {
             FileRangeLockGuard guard(file_path, first_offset, region_length, FileRangeLock::LockType::READ);
-            if (!needs_copy(frozen::MapFor(file_path), first_offset, rows_total)) {
-                // Bulk prefetch hint before the row-by-row walk: one madvise() covering the whole segment instead of one page fault
-                // per first-touched page as the scan goes forward.
-                advise(first_offset, region_length);
-                body(static_cast<const char *>(mapped_base) + first_offset, rows_total, 0);
+            ChunkRows chunk(file_path, mapped_base, first_offset, rows_total, row_length, decoded);
+            if (!chunk.AnyFrozen(0, rows_total)) {
+                // The body asks for what it scans and each request is advised on its own: no up-front madvise of the whole segment.
+                detail::CallBody(body, chunk, rows_total, 0);
                 done = true;
             }
         }
@@ -254,9 +326,8 @@ void ScanUnderReadLock(const std::string &file_path, void *mapped_base, unsigned
         bool more = true;
         {
             FileRangeLockGuard guard(file_path, offset, length, FileRangeLock::LockType::READ);
-            const std::shared_ptr<frozen::FreezeMap> frozen_map = frozen::MapFor(file_path);
-            ForEachAdviseRange(frozen_map.get(), offset, length, row_length, static_cast<uint64_t>(PAGE_SIZE), advise);
-            more = body(rows_at(offset, end - row), end - row, row);
+            ChunkRows chunk(file_path, mapped_base, offset, end - row, row_length, decoded);
+            more = detail::CallBody(body, chunk, end - row, row);
         }
         after();
         if (hook) hook(chunk_number);
@@ -268,7 +339,7 @@ void ScanUnderReadLock(const std::string &file_path, void *mapped_base, unsigned
 // A row-emitting scan (FindByValue, FindByPattern; RangeQuery stays sequential: its time is not in the scan) in parallel with its output in order: the region is cut into pieces
 // of ordered_piece_bytes (whole zone-map blocks), parallel_threads pieces at a time are produced on the shared XStorePreadPool, and
 // after each wave the calling thread consume()s the pieces' outputs in order, with no lock held. produce(rows_base, rows,
-// row_offset, out) runs under a READ lock on its chunk (see ScanUnderReadLock) and appends the chunk's output to out; consume(out)
+// row_offset, out) (rows_base may be a ChunkRows & in its place) runs under a READ lock on its chunk (see ScanUnderReadLock) and appends the chunk's output to out; consume(out)
 // returns false to stop. Returns `ran` false, having done nothing, when this scan should not run parallel (one thread, or fewer than two
 // pieces): the caller then runs its sequential path. rows_consumed tells where a stopped scan ended (see OrderedScan).
 // What ScanRegionOrdered did: `ran` is false when it did nothing (the caller runs its sequential path); otherwise rows_consumed is how many rows of
@@ -333,8 +404,12 @@ OrderedScan ScanRegionOrdered(const std::string &file_path, void *mapped_base, u
         ScanUnderReadLock(
             file_path, mapped_base, first_offset + piece.row * row_length, (piece.end - piece.row) * row_length, row_length,
             first_row_in_year + piece.row,
-            [&](const char *rows_base, unsigned long long rows, unsigned long long row_offset) {
-                produce(rows_base, rows, piece.row + row_offset, slot.out);
+            [&](ChunkRows &chunk, unsigned long long rows, unsigned long long row_offset) {
+                if constexpr (std::is_invocable_v<ProduceChunk &, ChunkRows &, unsigned long long, unsigned long long, std::string &>) {
+                    produce(chunk, rows, piece.row + row_offset, slot.out);
+                } else {
+                    produce(chunk.All(), rows, piece.row + row_offset, slot.out);
+                }
                 return true;
             },
             [] {});

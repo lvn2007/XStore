@@ -142,6 +142,13 @@ struct RecoveryResult {
 // logged at most once a minute.
 [[nodiscard]] const char *MaterializeRows(const FreezeMap &map, const char *mapped_base, uint64_t first_row, uint64_t rows, std::vector<char> &out);
 
+// MaterializeRows into a caller's buffer: the rows land at `dst` (room for rows * row_length bytes), nothing else is written. Returns dst. The scan
+// handle (XStore_ScanLock.h) decodes one requested range at its own offset of the scan's buffer with it.
+const char *MaterializeRowsInto(const FreezeMap &map, const char *mapped_base, uint64_t first_row, uint64_t rows, char *dst);
+
+// Frozen blocks a MaterializeRows / MaterializeRowsInto call has tried to decode since the process started (a damaged one counts). Tests only.
+[[nodiscard]] uint64_t MaterializedBlocksForTests();
+
 // A failed file only: whether `block`, listed raw, starts with the magic (see above). Reads its first byte.
 [[nodiscard]] bool RawListedBlockHoldsImage(int fd, const FreezeMap &map, uint64_t block);
 

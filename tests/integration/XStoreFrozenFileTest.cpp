@@ -1142,6 +1142,25 @@ TEST_F(FrozenFileTest, MaterializeRowsEqualsTheRawRowsOfAnyRange) {
     munmap(mapped, snapshot.size());
 }
 
+// The rows land at dst and nowhere else, and exactly the frozen blocks the range touches are decoded (a raw block the range touches costs nothing).
+TEST_F(FrozenFileTest, MaterializeRowsIntoWritesAtDstAndCountsTheFrozenBlocksItDecodes) {
+    const Geometry g = Geometry::For(ROW_LENGTH);
+    void *mapped = mmap(nullptr, snapshot.size(), PROT_READ, MAP_SHARED, fd, 0);
+    ASSERT_NE(mapped, MAP_FAILED);
+    for (const uint64_t b : {2ull, 3ull, 9ull}) ASSERT_EQ(FreezeBlock(fd, *map, b), FreezeResult::kFrozen);
+    const uint64_t first = g.FirstRow(2) + 5;                 // cut inside frozen block 2
+    const uint64_t count = g.FirstRow(4) + 3 - first;         // through frozen block 3, into raw block 4
+    const size_t bytes = static_cast<size_t>(count * ROW_LENGTH);
+    std::string out(bytes + 64, '\x7f');
+    const uint64_t before = MaterializedBlocksForTests();
+    const char *got = MaterializeRowsInto(*map, static_cast<const char *>(mapped), first, count, out.data());
+    EXPECT_EQ(got, out.data());
+    EXPECT_EQ(MaterializedBlocksForTests() - before, 2u) << "blocks 2 and 3 are frozen, block 4 is raw";
+    EXPECT_EQ(out.substr(0, bytes), snapshot.substr(first * ROW_LENGTH, bytes));
+    EXPECT_EQ(out.substr(bytes), std::string(64, '\x7f')) << "nothing is written past the range";
+    munmap(mapped, snapshot.size());
+}
+
 // F1 and F4: a damaged image reads as zeros (absent) and its neighbours as their rows; an image length from disk that points far past the block (and
 // the mapping) is refused before the decoder reads anything.
 TEST_F(FrozenFileTest, MaterializeRowsReadsADamagedOrHostileBlockAsAbsent) {
@@ -1253,6 +1272,112 @@ TEST_F(FrozenFileTest, ScanUnderReadLockHandsTheKernelRawRowsWhateverIsFrozen) {
         },
         [] {});
     EXPECT_EQ(seen, snapshot.substr(first_row * ROW_LENGTH, count * ROW_LENGTH));
+    munmap(mapped, snapshot.size());
+}
+
+// A lazy body that asks for nothing decodes nothing and advises nothing; one that asks for a zone-map block decodes only that block's frozen blocks.
+TEST_F(FrozenFileTest, ALazyBodyDecodesAndAdvisesOnlyWhatItAsksFor) {
+    const Geometry g = Geometry::For(ROW_LENGTH);
+    void *mapped = mmap(nullptr, snapshot.size(), PROT_READ, MAP_SHARED, fd, 0);
+    ASSERT_NE(mapped, MAP_FAILED);
+    for (uint64_t b = 0; b < 15; ++b) ASSERT_EQ(FreezeBlock(fd, *map, b), FreezeResult::kFrozen);   // zone-map blocks 0 and 1; block 15 is all holes (see SetUp)
+    xstore::scanlock::Config config;
+    config.chunk_bytes = 2 * g.rows_per_zone_block * ROW_LENGTH;   // chunk 0 = zones 0 and 1, chunk 1 = zone 2
+    xstore::scanlock::Set(config);
+    const auto scan = [&](auto &&body) {
+        xstore::scanlock::ScanUnderReadLock(path, mapped, 0, rows * ROW_LENGTH, ROW_LENGTH, 0, body, [] {});
+    };
+    uint64_t decoded = MaterializedBlocksForTests(), advised = xstore::scanlock::AdvisedBytesForTests();
+    scan([&](xstore::scanlock::ChunkRows &, unsigned long long, unsigned long long) { return true; });
+    EXPECT_EQ(MaterializedBlocksForTests(), decoded) << "nothing asked, nothing decoded";
+    EXPECT_EQ(xstore::scanlock::AdvisedBytesForTests(), advised) << "nothing asked, nothing advised";
+
+    std::string got;
+    decoded = MaterializedBlocksForTests();
+    scan([&](xstore::scanlock::ChunkRows &chunk, unsigned long long n, unsigned long long row_offset) {
+        if (row_offset == 0) got.assign(chunk.Rows(g.rows_per_zone_block, g.rows_per_zone_block), g.rows_per_zone_block * ROW_LENGTH);   // zone 1 only
+        (void)n;
+        return true;
+    });
+    EXPECT_EQ(got, snapshot.substr(g.rows_per_zone_block * ROW_LENGTH, g.rows_per_zone_block * ROW_LENGTH));
+    EXPECT_EQ(MaterializedBlocksForTests() - decoded, 7u) << "zone 1 holds 7 frozen blocks (8..14), zone 0 was not asked for";
+    munmap(mapped, snapshot.size());
+}
+
+// Two requests inside one zone-map block each return their own correct rows, and the first pointer stays valid after the second request.
+TEST_F(FrozenFileTest, TwoRequestsInOneChunkBothReturnTheirRowsAndTheFirstStaysValid) {
+    void *mapped = mmap(nullptr, snapshot.size(), PROT_READ, MAP_SHARED, fd, 0);
+    ASSERT_NE(mapped, MAP_FAILED);
+    for (const uint64_t b : {0ull, 1ull}) ASSERT_EQ(FreezeBlock(fd, *map, b), FreezeResult::kFrozen);   // the 100 rows are all in block 0 (about 186 rows per block)
+    std::string first_copy, second_copy;
+    xstore::scanlock::ScanUnderReadLock(
+        path, mapped, 0, 100 * ROW_LENGTH, ROW_LENGTH, 0,
+        [&](xstore::scanlock::ChunkRows &chunk, unsigned long long, unsigned long long) {
+            const char *a = chunk.Rows(10, 20);
+            const char *b = chunk.Rows(60, 30);
+            first_copy.assign(a, 20 * ROW_LENGTH);    // read after the second request
+            second_copy.assign(b, 30 * ROW_LENGTH);
+            return true;
+        },
+        [] {});
+    EXPECT_EQ(first_copy, snapshot.substr(10 * ROW_LENGTH, 20 * ROW_LENGTH));
+    EXPECT_EQ(second_copy, snapshot.substr(60 * ROW_LENGTH, 30 * ROW_LENGTH));
+    munmap(mapped, snapshot.size());
+}
+
+// A request with no frozen block in it is the mapping itself, even when another part of the chunk is frozen.
+TEST_F(FrozenFileTest, ARequestWithNoFrozenBlockIsTheMappingEvenInAChunkThatHoldsOne) {
+    const Geometry g = Geometry::For(ROW_LENGTH);
+    void *mapped = mmap(nullptr, snapshot.size(), PROT_READ, MAP_SHARED, fd, 0);
+    ASSERT_NE(mapped, MAP_FAILED);
+    ASSERT_EQ(FreezeBlock(fd, *map, 9), FreezeResult::kFrozen);   // zone 1
+    xstore::scanlock::Config config;
+    config.chunk_bytes = 3 * g.rows_per_zone_block * ROW_LENGTH;   // the whole file is one chunk
+    xstore::scanlock::Set(config);
+    const char *zone0 = nullptr, *zone1 = nullptr;
+    xstore::scanlock::ScanUnderReadLock(
+        path, mapped, 0, rows * ROW_LENGTH, ROW_LENGTH, 0,
+        [&](xstore::scanlock::ChunkRows &chunk, unsigned long long, unsigned long long) {
+            zone0 = chunk.Rows(0, g.rows_per_zone_block);
+            zone1 = chunk.Rows(g.rows_per_zone_block, g.rows_per_zone_block);
+            return true;
+        },
+        [] {});
+    EXPECT_EQ(zone0, static_cast<const char *>(mapped));
+    EXPECT_NE(zone1, static_cast<const char *>(mapped) + g.rows_per_zone_block * ROW_LENGTH);
+    munmap(mapped, snapshot.size());
+}
+
+// The poison hook fills the decode buffer with 0xA5 before the first request of a chunk, so a kernel that reads rows it did not ask for gets garbage, not
+// zeros or the previous chunk's rows. Asked rows are still right.
+TEST_F(FrozenFileTest, PoisonedUnrequestedRowsDoNotDisturbTheRequestedOnes) {
+    void *mapped = mmap(nullptr, snapshot.size(), PROT_READ, MAP_SHARED, fd, 0);
+    ASSERT_NE(mapped, MAP_FAILED);
+    ASSERT_EQ(FreezeBlock(fd, *map, 0), FreezeResult::kFrozen);   // holds the 100 rows of the region
+    xstore::scanlock::SetPoisonUnrequestedRowsForTests(true);
+    std::string asked;
+    xstore::scanlock::ScanUnderReadLock(
+        path, mapped, 0, 100 * ROW_LENGTH, ROW_LENGTH, 0,
+        [&](xstore::scanlock::ChunkRows &chunk, unsigned long long, unsigned long long) {
+            asked.assign(chunk.Rows(0, 50), 50 * ROW_LENGTH);
+            return true;
+        },
+        [] {});
+    xstore::scanlock::SetPoisonUnrequestedRowsForTests(false);
+    EXPECT_EQ(asked, snapshot.substr(0, 50 * ROW_LENGTH));
+    munmap(mapped, snapshot.size());
+}
+
+// The layout refusal (F6) is made for the chunk, not for the first request: a lazy body that asks for nothing still gets the refusal.
+TEST_F(FrozenFileTest, ALazyBodyThatAsksForNothingStillGetsTheLayoutRefusal) {
+    void *mapped = mmap(nullptr, snapshot.size(), PROT_READ, MAP_SHARED, fd, 0);
+    ASSERT_NE(mapped, MAP_FAILED);
+    ASSERT_EQ(FreezeBlock(fd, *map, 3), FreezeResult::kFrozen);
+    constexpr uint16_t NARROW = 1000;   // not the map's row length
+    EXPECT_THROW(xstore::scanlock::ScanUnderReadLock(
+                     path, mapped, 0, 10 * NARROW, NARROW, 0,
+                     [&](xstore::scanlock::ChunkRows &, unsigned long long, unsigned long long) { return true; }, [] {}),
+                 std::runtime_error);
     munmap(mapped, snapshot.size());
 }
 

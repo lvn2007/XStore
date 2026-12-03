@@ -25,12 +25,74 @@ TEST_F(XStoreFrozenReadTest, EveryReadAnswersTheSameFrozenAndRaw) {
     ExpectAllProbesEqual();
 }
 
+// A kernel that read a row it did not ask for would read 0xA5 in a decoded chunk, so the frozen answers would differ from the raw ones.
+TEST_F(XStoreFrozenReadTest, EveryReadAnswersTheSameFrozenAndRawWithUnrequestedRowsPoisoned) {
+    FreezeFrozenDb();
+    xstore::scanlock::SetPoisonUnrequestedRowsForTests(true);
+    ExpectAllProbesEqual();
+    xstore::scanlock::SetPoisonUnrequestedRowsForTests(false);
+}
+
+// The lazy answer of every probe equals the answer when every row of every chunk is requested before the body runs (what a scan did before the handle).
+TEST_F(XStoreFrozenReadTest, EveryProbeAnswersTheSameLazyAndEager) {
+    FreezeFrozenDb();
+    for (const xstore::scanlock::Config &config : ScanConfigs()) {
+        xstore::scanlock::Set(config);
+        for (const auto &[name, probe] : Probes()) {
+            xstore::scanlock::SetEagerRowsForTests(true);
+            const std::string eager = probe("FROZENDB");
+            xstore::scanlock::SetEagerRowsForTests(false);
+            const std::string lazy = probe("FROZENDB");
+            EXPECT_TRUE(lazy == eager) << "probe " << name << " (parallel_threads " << config.parallel_threads << ", chunk_bytes " << config.chunk_bytes << ")";
+        }
+    }
+    xstore::scanlock::Set(xstore::scanlock::Config{});
+}
+
 TEST_F(XStoreFrozenReadTest, ADatabaseThatWasFrozenAndThawedAnswersAsBefore) {
     FreezeFrozenDb();
     const XStore_Proto::Freeze_REP thawed = store->FreezeDatabase("FROZENDB", 0, /*thaw=*/true, 0);
     EXPECT_GT(thawed.blockschanged(), 0u) << thawed.status();
     EXPECT_FALSE(xstore::frozen::FreezeRegistry::Any());
     ExpectAllProbesEqual();
+}
+
+// A Sum over whole zone-map blocks is answered from the zone map: nothing is advised and no frozen block is decoded. (ROW_COUNT 40000 = two whole blocks of
+// 16384 rows and a partial third.) The raw database advises nothing either.
+TEST_F(XStoreFrozenReadTest, ASumOverWholeZoneMapBlocksDecodesAndAdvisesNothing) {
+    FreezeFrozenDb();
+    const unsigned long long last = T0 + 2 * 16384 - 1;
+    xstore::scanlock::Set(xstore::scanlock::Config{});
+    for (const char *db : {"FROZENDB", "RAWDB"}) {
+        const uint64_t decoded = xstore::frozen::MaterializedBlocksForTests(), advised = xstore::scanlock::AdvisedBytesForTests();
+        XStore_Proto::Sum_REP rep;
+        store->SumAggregate(T0, last, db, 1, &rep);
+        EXPECT_EQ(xstore::frozen::MaterializedBlocksForTests(), decoded) << db;
+        EXPECT_EQ(xstore::scanlock::AdvisedBytesForTests(), advised) << db << " (if this fails because a block has no zone-map stats yet, the fixture is incomplete: fix the fixture, do not weaken the test)";
+        EXPECT_EQ(rep.opstatus(), "SUCCESS") << rep.opstatus();
+    }
+}
+
+// A Sum over a range cut inside the first and last blocks scans only those two end blocks: at most their freeze blocks are decoded (2 x 8), against all
+// of the range's blocks when every row of the chunk is requested up front (the eager reference).
+TEST_F(XStoreFrozenReadTest, ASumOverACutRangeDecodesOnlyTheEndBlocks) {
+    FreezeFrozenDb();
+    xstore::scanlock::Set(xstore::scanlock::Config{});
+    const unsigned long long a = T0 + 100, b = T0 + 2 * 16384 + 5000;
+    XStore_Proto::Sum_REP lazy_rep, eager_rep, raw_rep;
+    uint64_t before = xstore::frozen::MaterializedBlocksForTests();
+    store->SumAggregate(a, b, "FROZENDB", 1, &lazy_rep);
+    const uint64_t lazy = xstore::frozen::MaterializedBlocksForTests() - before;
+    xstore::scanlock::SetEagerRowsForTests(true);
+    before = xstore::frozen::MaterializedBlocksForTests();
+    store->SumAggregate(a, b, "FROZENDB", 1, &eager_rep);
+    const uint64_t eager = xstore::frozen::MaterializedBlocksForTests() - before;
+    xstore::scanlock::SetEagerRowsForTests(false);
+    store->SumAggregate(a, b, "RAWDB", 1, &raw_rep);
+    EXPECT_LE(lazy, 16u + 8u) << "two end blocks of 8 freeze blocks (the cut blocks' neighbours inside a chunk are not asked for)";
+    EXPECT_LT(lazy, eager);
+    EXPECT_EQ(lazy_rep.SerializeAsString(), raw_rep.SerializeAsString());
+    EXPECT_EQ(eager_rep.SerializeAsString(), raw_rep.SerializeAsString());
 }
 
 TEST_F(XStoreFrozenReadTest, TheCommandHonoursMaxBlocksTheYearAndAMissingDb) {
@@ -127,6 +189,57 @@ protected:
 TEST_F(XStoreFrozenTypedReadTest, EveryReadAnswersTheSameFrozenAndRawWithTypedRowsAndNulls) {
     FreezeFrozenDb();
     ExpectAllProbesEqual();
+}
+
+// A kernel that read a row it did not ask for would read 0xA5 in a decoded chunk, so the frozen answers would differ from the raw ones.
+TEST_F(XStoreFrozenTypedReadTest, EveryReadAnswersTheSameFrozenAndRawWithUnrequestedRowsPoisonedTyped) {
+    FreezeFrozenDb();
+    xstore::scanlock::SetPoisonUnrequestedRowsForTests(true);
+    ExpectAllProbesEqual();
+    xstore::scanlock::SetPoisonUnrequestedRowsForTests(false);
+}
+
+// The lazy answer of every probe equals the answer when every row of every chunk is requested before the body runs (what a scan did before the handle).
+TEST_F(XStoreFrozenTypedReadTest, EveryProbeAnswersTheSameLazyAndEagerTyped) {
+    FreezeFrozenDb();
+    for (const xstore::scanlock::Config &config : ScanConfigs()) {
+        xstore::scanlock::Set(config);
+        for (const auto &[name, probe] : Probes()) {
+            xstore::scanlock::SetEagerRowsForTests(true);
+            const std::string eager = probe("FROZENDB");
+            xstore::scanlock::SetEagerRowsForTests(false);
+            const std::string lazy = probe("FROZENDB");
+            EXPECT_TRUE(lazy == eager) << "probe " << name << " (parallel_threads " << config.parallel_threads << ", chunk_bytes " << config.chunk_bytes << ")";
+        }
+    }
+    xstore::scanlock::Set(xstore::scanlock::Config{});
+}
+
+// A value no row holds: the bloom rules out every block, so FindByValue touches no row. Frozen, it decodes nothing; and the raw run shows the bloom
+// really pruned (advised far less than the region), so this test cannot pass for the wrong reason.
+TEST_F(XStoreFrozenTypedReadTest, AFindByValueOfAnAbsentValueDecodesNoFrozenBlock) {
+    FreezeFrozenDb();
+    const XStore_Proto::FData target = FDouble(-98765.4321);
+    const auto run = [&](const char *db) {
+        std::string buffer;
+        store->FindByValue(T0, T0 + ROW_COUNT - 1, db, 0, target, XStoreTunables::STREAMED_QUERY_CHUNK_SIZE_BYTES,
+                           [&](std::string &&chunk, bool) { buffer += chunk; });
+        return buffer;
+    };
+    for (const xstore::scanlock::Config &config : ScanConfigs()) {
+        xstore::scanlock::Set(config);
+        uint64_t advised = xstore::scanlock::AdvisedBytesForTests();
+        const std::string raw = run("RAWDB");
+        const uint64_t raw_advised = xstore::scanlock::AdvisedBytesForTests() - advised;
+        ASSERT_LT(raw_advised, ROW_COUNT * ROW_LENGTH / 4) << "the bloom must have pruned the raw scan; if not, the fixture has no bloom for column 0 and this test needs one built first";
+        const uint64_t decoded = xstore::frozen::MaterializedBlocksForTests();
+        advised = xstore::scanlock::AdvisedBytesForTests();
+        const std::string frozen = run("FROZENDB");
+        EXPECT_EQ(xstore::frozen::MaterializedBlocksForTests(), decoded) << "chunk_bytes " << config.chunk_bytes;
+        EXPECT_EQ(xstore::scanlock::AdvisedBytesForTests() - advised, 0u) << "chunk_bytes " << config.chunk_bytes;
+        EXPECT_EQ(frozen, raw);
+    }
+    xstore::scanlock::Set(xstore::scanlock::Config{});
 }
 
 // Review I1: no memory to decode a frozen block (here: every ReadBlock fails as if its allocation threw) is a read error on every path, never an

@@ -57,8 +57,13 @@ void XStore::WalkYearSpan(const std::string &db_base_path, const XStore_Proto::C
                 // row-by-row walk: aggregates walk the full span with no early exit, so the whole region is always touched.
                 xstore::scanlock::ScanUnderReadLock(target_file_path, mapped_base, first_offset, region_length, cfg_struct.rowlength(),
                                   iter_epoch - curr_ts.first_epoch,
-                                  [&](const char *rows_base, unsigned long long rows, unsigned long long row_offset) {
-                                      kernel(rows_base, rows, curr_ts.year, iter_epoch - curr_ts.first_epoch + row_offset);
+                                  [&](xstore::scanlock::ChunkRows &chunk, unsigned long long rows, unsigned long long row_offset) {
+                                      const unsigned long long first_row = iter_epoch - curr_ts.first_epoch + row_offset;
+                                      if constexpr (std::is_invocable_v<Kernel &, xstore::scanlock::ChunkRows &, unsigned long long, unsigned short, unsigned long long>) {
+                                          kernel(chunk, rows, curr_ts.year, first_row);   // asks for the rows it scans
+                                      } else {
+                                          kernel(chunk.All(), rows, curr_ts.year, first_row);
+                                      }
                                       return true;
                                   },
                                   [] {});
@@ -112,16 +117,28 @@ PartialState XStore::WalkYearSpanParallel(const std::string &db_base_path, const
         }
     }
 
+    // One WalkYearSpan over [from, to] into `state`, with the segment kernel in whichever form it takes (the handle, or a pointer to every row).
+    const auto walk = [&](unsigned long long from, unsigned long long to, PartialState &state) {
+        if constexpr (std::is_invocable_v<SegmentKernel &, PartialState &, xstore::scanlock::ChunkRows &, unsigned long long, unsigned short, unsigned long long>) {
+            WalkYearSpan(db_base_path, cfg_struct, from, to,
+                [&](xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process, unsigned short year, unsigned long long first_row_index) {
+                    segment_kernel(state, rows, rows_to_process, year, first_row_index);
+                });
+        } else {
+            WalkYearSpan(db_base_path, cfg_struct, from, to,
+                [&](const char *rows_base, unsigned long long rows_to_process, unsigned short year, unsigned long long first_row_index) {
+                    segment_kernel(state, rows_base, rows_to_process, year, first_row_index);
+                });
+        }
+    };
+
     if (segments.size() < (split_years ? 2 : K_MIN_SEGMENTS_FOR_PARALLEL_WALK)) {
         // Narrow span -- delegate straight to the existing sequential walk,
         // no threads, no merge step, byte-for-byte the same code path this
         // function used before parallelism existed.
         PartialState result = initial_state;
         reserve_fn(result, end_epoch_t - start_epoch_t + 1);
-        WalkYearSpan(db_base_path, cfg_struct, start_epoch_t, end_epoch_t,
-            [&](const char *rows_base, unsigned long long rows_to_process, unsigned short year, unsigned long long first_row_index) {
-                segment_kernel(result, rows_base, rows_to_process, year, first_row_index);
-            });
+        walk(start_epoch_t, end_epoch_t, result);
         return result;
     }
 
@@ -152,10 +169,7 @@ PartialState XStore::WalkYearSpanParallel(const std::string &db_base_path, const
         // exactly once -- reuses the exact same GetOrMapFile/lock/madvise/
         // kernel-call logic the sequential path uses, just invoked
         // per-segment instead of once for the whole span.
-        WalkYearSpan(db_base_path, cfg_struct, seg.start, seg.end,
-            [&](const char *rows_base, unsigned long long rows_to_process, unsigned short year, unsigned long long first_row_index) {
-                segment_kernel(partial_results[s], rows_base, rows_to_process, year, first_row_index);
-            });
+        walk(seg.start, seg.end, partial_results[s]);
     });
     }
 
@@ -291,7 +305,7 @@ uint64_t AggregateWorkingSetEstimate(unsigned long long start_epoch_t, unsigned 
 template <typename Cmp, typename PruneCheck>
 void XStore::ScanSegmentWithZoneMapPruning(const std::string &db_base_path, unsigned short year, const xstore::layout::RowLayout &layout,
                                             uint32_t tracked_column_count,
-                                            const char *rows_base, unsigned long long rows_to_process,
+                                            xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process,
                                             unsigned long long first_row_index, unsigned short column_idx,
                                             ValueStruct &best_value, XStore_Proto::FData &best_data,
                                             PruneCheck &&should_skip_block) {
@@ -310,7 +324,6 @@ void XStore::ScanSegmentWithZoneMapPruning(const std::string &db_base_path, unsi
         uint64_t block_first_row = std::max(first_row, block * rows_per_block);
         uint64_t block_last_row = std::min(last_row, block * rows_per_block + rows_per_block - 1);
         uint64_t block_row_count = block_last_row - block_first_row + 1;
-        const char *block_rows_base = rows_base + (block_first_row - first_row) * row_length;
 
         // Under the scan chunk's READ lock (callers run only inside WalkYearSpan's ScanUnderReadLock callback), so a writer
         // of these rows has marked them pending first; tested by IndexerQueryTest.QueriesDuringInsertsMatchAScanOracle.
@@ -323,13 +336,13 @@ void XStore::ScanSegmentWithZoneMapPruning(const std::string &db_base_path, unsi
         // Not prunable (no zone-map coverage yet, column past the tracked
         // cap, or the zone map says this block could improve the answer)
         // -- scan it for real.
-        ProcessFileRangeSelect<Cmp>(block_rows_base, block_row_count, layout, column_idx, best_value, best_data);
+        ProcessFileRangeSelect<Cmp>(rows.Rows(block_first_row - first_row, block_row_count), block_row_count, layout, column_idx, best_value, best_data);
     }
 }
 
 void XStore::AccumulateSegmentWithZoneMapPushdown(const std::string &db_base_path, unsigned short year, const xstore::layout::RowLayout &layout,
                                                    uint32_t tracked_column_count,
-                                                   const char *rows_base, unsigned long long rows_to_process,
+                                                   xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process,
                                                    unsigned long long first_row_index, unsigned short column_idx,
                                                    double &sum_out, unsigned long long &valid_count_out,
                                                    double *sum_sq_out) {
@@ -370,14 +383,13 @@ void XStore::AccumulateSegmentWithZoneMapPushdown(const std::string &db_base_pat
         uint64_t block_first_row = std::max(first_row, block_own_first_row);
         uint64_t block_last_row = std::min(last_row, block_own_last_row);
         uint64_t block_row_count = block_last_row - block_first_row + 1;
-        const char *block_rows_base = rows_base + (block_first_row - first_row) * row_length;
-        ProcessFileRangeAccumulate(block_rows_base, block_row_count, layout, column_idx, sum_out, valid_count_out, sum_sq_out);
+        ProcessFileRangeAccumulate(rows.Rows(block_first_row - first_row, block_row_count), block_row_count, layout, column_idx, sum_out, valid_count_out, sum_sq_out);
     }
 }
 
 void XStore::ScanSegmentForExistence(const std::string &db_base_path, unsigned short year, const xstore::layout::RowLayout &layout,
                                       uint32_t tracked_column_count,
-                                      const char *rows_base, unsigned long long rows_to_process,
+                                      xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process,
                                       unsigned long long first_row_index, unsigned short column_idx,
                                       bool &found_out) {
     const uint16_t row_length = static_cast<uint16_t>(layout.RowLength());
@@ -397,7 +409,6 @@ void XStore::ScanSegmentForExistence(const std::string &db_base_path, unsigned s
         uint64_t block_first_row = std::max(first_row, block_own_first_row);
         uint64_t block_last_row = std::min(last_row, block_own_last_row);
         uint64_t block_row_count = block_last_row - block_first_row + 1;
-        const char *block_rows_base = rows_base + (block_first_row - first_row) * row_length;
 
         // Under the scan chunk's READ lock (callers run only inside WalkYearSpan's ScanUnderReadLock callback), so a writer
         // of these rows has marked them pending first; tested by IndexerQueryTest.QueriesDuringInsertsMatchAScanOracle.
@@ -435,7 +446,7 @@ void XStore::ScanSegmentForExistence(const std::string &db_base_path, unsigned s
         // here: only whether a valid value was found at all matters.
         ValueStruct best_value;
         XStore_Proto::FData best_data;
-        ProcessFileRangeSelect<std::less<long double>>(block_rows_base, block_row_count, layout, column_idx, best_value, best_data);
+        ProcessFileRangeSelect<std::less<long double>>(rows.Rows(block_first_row - first_row, block_row_count), block_row_count, layout, column_idx, best_value, best_data);
         if (best_value.is_initialized) {
             found_out = true;
             return;
@@ -445,7 +456,7 @@ void XStore::ScanSegmentForExistence(const std::string &db_base_path, unsigned s
 
 void XStore::ScanSegmentForOhlc(const std::string &db_base_path, unsigned short year, const xstore::layout::RowLayout &layout,
                                  uint32_t tracked_column_count,
-                                 const char *rows_base, unsigned long long rows_to_process,
+                                 xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process,
                                  unsigned long long first_row_index, unsigned short column_idx,
                                  double &open_out, bool &open_set_out,
                                  double &high_out, double &low_out, bool &high_low_set_out,
@@ -495,11 +506,10 @@ void XStore::ScanSegmentForOhlc(const std::string &db_base_path, unsigned short 
         uint64_t block_first_row = std::max(first_row, block_own_first_row);
         uint64_t block_last_row = std::min(last_row, block_own_last_row);
         uint64_t block_row_count = block_last_row - block_first_row + 1;
-        const char *block_rows_base = rows_base + (block_first_row - first_row) * row_length;
 
         double local_open = 0.0, local_high = 0.0, local_low = 0.0, local_close = 0.0;
         bool local_open_set = false, local_high_low_set = false, local_close_set = false;
-        ProcessFileRangeOhlc(block_rows_base, block_row_count, layout, column_idx,
+        ProcessFileRangeOhlc(rows.Rows(block_first_row - first_row, block_row_count), block_row_count, layout, column_idx,
                               local_open, local_open_set, local_high, local_low, local_high_low_set,
                               local_close, local_close_set);
         if (!local_close_set) continue; // nothing valid in this sub-range
@@ -553,9 +563,9 @@ void XStore::MinAggregate(unsigned long long int start_epoch_t, unsigned long lo
     // cross-year tie on an aggregate extremum.
     MinMaxPartial final = WalkYearSpanParallel<MinMaxPartial>(db_base_path_str, cfg_struct, start_epoch_t, end_epoch_t,
         MinMaxPartial{},
-        [&](MinMaxPartial &partial, const char *rows_base, unsigned long long rows_to_process, unsigned short year, unsigned long long first_row_index) {
+        [&](MinMaxPartial &partial, xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process, unsigned short year, unsigned long long first_row_index) {
             ScanSegmentWithZoneMapPruning<std::less<long double>>(db_base_path_str, year, *layout, EffectiveTrackedColumnCount(cfg_struct),
-                rows_base, rows_to_process, first_row_index, column_idx, partial.value, partial.data,
+                rows, rows_to_process, first_row_index, column_idx, partial.value, partial.data,
                 [&](const ZoneMapEntry &e) {
                     // MIN: a block whose smallest value is already >= our
                     // current best can't improve it -- skip.
@@ -607,9 +617,9 @@ void XStore::MaxAggregate(unsigned long long int start_epoch_t, unsigned long lo
 
     MinMaxPartial final = WalkYearSpanParallel<MinMaxPartial>(db_base_path_str, cfg_struct, start_epoch_t, end_epoch_t,
         MinMaxPartial{},
-        [&](MinMaxPartial &partial, const char *rows_base, unsigned long long rows_to_process, unsigned short year, unsigned long long first_row_index) {
+        [&](MinMaxPartial &partial, xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process, unsigned short year, unsigned long long first_row_index) {
             ScanSegmentWithZoneMapPruning<std::greater<long double>>(db_base_path_str, year, *layout, EffectiveTrackedColumnCount(cfg_struct),
-                rows_base, rows_to_process, first_row_index, column_idx, partial.value, partial.data,
+                rows, rows_to_process, first_row_index, column_idx, partial.value, partial.data,
                 [&](const ZoneMapEntry &e) {
                     // MAX: a block whose largest value is already <= our
                     // current best can't improve it -- skip.
@@ -672,10 +682,10 @@ void XStore::SumAggregate(unsigned long long int start_epoch_t, unsigned long lo
     // exact-value check, which stays on the sequential path (single-year span).
     SumPartial final = WalkYearSpanParallel<SumPartial>(db_base_path_str, cfg_struct, start_epoch_t, end_epoch_t,
         SumPartial{},
-        [&](SumPartial &partial, const char *rows_base, unsigned long long rows_to_process,
+        [&](SumPartial &partial, xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process,
             unsigned short year, unsigned long long first_row_index) {
             AccumulateSegmentWithZoneMapPushdown(db_base_path_str, year, *layout, EffectiveTrackedColumnCount(cfg_struct),
-                rows_base, rows_to_process, first_row_index, column_idx, partial.sum, partial.count);
+                rows, rows_to_process, first_row_index, column_idx, partial.sum, partial.count);
         },
         [](SumPartial &final_state, SumPartial &partial) {
             final_state.sum += partial.sum;
@@ -723,10 +733,10 @@ void XStore::AvgAggregate(unsigned long long int start_epoch_t, unsigned long lo
     // divide after.
     SumPartial final = WalkYearSpanParallel<SumPartial>(db_base_path_str, cfg_struct, start_epoch_t, end_epoch_t,
         SumPartial{},
-        [&](SumPartial &partial, const char *rows_base, unsigned long long rows_to_process,
+        [&](SumPartial &partial, xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process,
             unsigned short year, unsigned long long first_row_index) {
             AccumulateSegmentWithZoneMapPushdown(db_base_path_str, year, *layout, EffectiveTrackedColumnCount(cfg_struct),
-                rows_base, rows_to_process, first_row_index, column_idx, partial.sum, partial.count);
+                rows, rows_to_process, first_row_index, column_idx, partial.sum, partial.count);
         },
         [](SumPartial &final_state, SumPartial &partial) {
             final_state.sum += partial.sum;
@@ -776,10 +786,10 @@ void XStore::VarianceAggregate(unsigned long long int start_epoch_t, unsigned lo
     // for how sum_sq folds through both the pushdown and real-scan paths.
     VariancePartial final = WalkYearSpanParallel<VariancePartial>(db_base_path_str, cfg_struct, start_epoch_t, end_epoch_t,
         VariancePartial{},
-        [&](VariancePartial &partial, const char *rows_base, unsigned long long rows_to_process,
+        [&](VariancePartial &partial, xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process,
             unsigned short year, unsigned long long first_row_index) {
             AccumulateSegmentWithZoneMapPushdown(db_base_path_str, year, *layout, EffectiveTrackedColumnCount(cfg_struct),
-                rows_base, rows_to_process, first_row_index, column_idx, partial.sum, partial.count, &partial.sum_sq);
+                rows, rows_to_process, first_row_index, column_idx, partial.sum, partial.count, &partial.sum_sq);
         },
         [](VariancePartial &final_state, VariancePartial &partial) {
             final_state.sum += partial.sum;
@@ -830,10 +840,10 @@ void XStore::StddevAggregate(unsigned long long int start_epoch_t, unsigned long
     // VarianceAggregate -- Stddev is just its sqrt.
     VariancePartial final = WalkYearSpanParallel<VariancePartial>(db_base_path_str, cfg_struct, start_epoch_t, end_epoch_t,
         VariancePartial{},
-        [&](VariancePartial &partial, const char *rows_base, unsigned long long rows_to_process,
+        [&](VariancePartial &partial, xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process,
             unsigned short year, unsigned long long first_row_index) {
             AccumulateSegmentWithZoneMapPushdown(db_base_path_str, year, *layout, EffectiveTrackedColumnCount(cfg_struct),
-                rows_base, rows_to_process, first_row_index, column_idx, partial.sum, partial.count, &partial.sum_sq);
+                rows, rows_to_process, first_row_index, column_idx, partial.sum, partial.count, &partial.sum_sq);
         },
         [](VariancePartial &final_state, VariancePartial &partial) {
             final_state.sum += partial.sum;
@@ -885,9 +895,9 @@ void XStore::ExistsAggregate(unsigned long long int start_epoch_t, unsigned long
     // real, successful EXISTS=false result.
     ExistsPartial final = WalkYearSpanParallel<ExistsPartial>(db_base_path_str, cfg_struct, start_epoch_t, end_epoch_t,
         ExistsPartial{},
-        [&](ExistsPartial &partial, const char *rows_base, unsigned long long rows_to_process, unsigned short year, unsigned long long first_row_index) {
+        [&](ExistsPartial &partial, xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process, unsigned short year, unsigned long long first_row_index) {
             ScanSegmentForExistence(db_base_path_str, year, *layout, EffectiveTrackedColumnCount(cfg_struct),
-                rows_base, rows_to_process, first_row_index, column_idx, partial.found);
+                rows, rows_to_process, first_row_index, column_idx, partial.found);
         },
         [](ExistsPartial &final_state, ExistsPartial &partial) {
             final_state.found = final_state.found || partial.found;
@@ -933,9 +943,9 @@ void XStore::OhlcAggregate(unsigned long long int start_epoch_t, unsigned long l
     // of within one.
     OhlcPartial final = WalkYearSpanParallel<OhlcPartial>(db_base_path_str, cfg_struct, start_epoch_t, end_epoch_t,
         OhlcPartial{},
-        [&](OhlcPartial &partial, const char *rows_base, unsigned long long rows_to_process, unsigned short year, unsigned long long first_row_index) {
+        [&](OhlcPartial &partial, xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process, unsigned short year, unsigned long long first_row_index) {
             ScanSegmentForOhlc(db_base_path_str, year, *layout, EffectiveTrackedColumnCount(cfg_struct),
-                rows_base, rows_to_process, first_row_index, column_idx,
+                rows, rows_to_process, first_row_index, column_idx,
                 partial.open, partial.open_set, partial.high, partial.low, partial.high_low_set,
                 partial.close, partial.close_set);
         },
@@ -1395,9 +1405,10 @@ XStore::RunState XStore::FindByValueRun(FindByValueJob &job, const std::function
 
             // The block loop over the rows [chunk_lo, chunk_hi] (whole zone-map blocks, except at the ends of the queried range);
             // emit(e, row_ptr) returns false to stop the scan. It only reads shared state, so pieces may run it in parallel.
-            // chunk_base is the chunk's first row (epoch chunk_lo) as ScanUnderReadLock / ScanRegionOrdered hand it over: a frozen block's rows are only
-            // there (decoded), never in the mapping.
-            auto scan_rows = [&](const char *chunk_base, unsigned long long int chunk_lo, unsigned long long int chunk_hi, auto &&emit) {
+            // chunk is the chunk's rows (the first is epoch chunk_lo) as ScanUnderReadLock / ScanRegionOrdered hand them over: a block's rows are asked
+            // for only when the block is bitmap-candidate or must be scanned (a frozen block's rows are only there decoded, never in the mapping); a
+            // bloom-absent block never asks.
+            auto scan_rows = [&](xstore::scanlock::ChunkRows &chunk, unsigned long long int chunk_lo, unsigned long long int chunk_hi, auto &&emit) {
             bool stop = false;
             unsigned long long int epoch_time = chunk_lo;
             while (epoch_time <= chunk_hi) {
@@ -1406,6 +1417,12 @@ XStore::RunState XStore::FindByValueRun(FindByValueJob &job, const std::function
                 uint64_t block_start_row = block_index * rows_per_block;
                 unsigned long long int block_end_epoch = std::min(chunk_hi,
                     static_cast<unsigned long long int>(curr_ts.first_epoch + block_start_row + rows_per_block - 1));
+                // The rows of [epoch_time, block_end_epoch], asked for on the first need.
+                const char *block_rows = nullptr;
+                const auto rows_of_block = [&]() -> const char * {
+                    if (block_rows == nullptr) block_rows = chunk.Rows(epoch_time - chunk_lo, block_end_epoch - epoch_time + 1);
+                    return block_rows;
+                };
 
                 // Bloom said "definitely absent" for this whole block -- skip
                 // it without touching a row. This is the only tier that may
@@ -1432,7 +1449,8 @@ XStore::RunState XStore::FindByValueRun(FindByValueJob &job, const std::function
                     for (; it != bitmap_candidate_rows.end() && *it < block_start_row + rows_per_block; ++it) {
                         unsigned long long int e = curr_ts.first_epoch + *it;
                         if (e < chunk_lo || e > chunk_hi) continue; // clip to this chunk (inside the queried range)
-                        const char *row_ptr = chunk_base + (e - chunk_lo) * cfg_struct.rowlength();
+                        // e >= epoch_time: the first block starts at chunk_lo and the later ones at a block start.
+                        const char *row_ptr = rows_of_block() + (e - epoch_time) * cfg_struct.rowlength();
                         if (!row_still_matches(row_ptr)) continue; // stale directory entry
                         if (!emit(e, row_ptr)) { stop = true; break; }
                     }
@@ -1446,7 +1464,7 @@ XStore::RunState XStore::FindByValueRun(FindByValueJob &job, const std::function
 
                 if (must_scan && column_idx >= 0) {
                     for (unsigned long long int e = epoch_time; e <= block_end_epoch; e++) {
-                        const char *row_ptr = chunk_base + (e - chunk_lo) * cfg_struct.rowlength();
+                        const char *row_ptr = rows_of_block() + (e - epoch_time) * cfg_struct.rowlength();
                         if (row_still_matches(row_ptr) && !emit(e, row_ptr)) { stop = true; break; }
                     }
                 }
@@ -1462,9 +1480,9 @@ XStore::RunState XStore::FindByValueRun(FindByValueJob &job, const std::function
             unsigned long long int parked_epoch = 0;
             const xstore::scanlock::OrderedScan ordered = xstore::scanlock::ScanRegionOrdered(
                     target_file_path, mapped_base, first_offset, region_length, cfg_struct.rowlength(), iter_epoch - curr_ts.first_epoch,
-                    [&](const char *rows_base, unsigned long long rows, unsigned long long row_offset, std::string &out) {
+                    [&](xstore::scanlock::ChunkRows &chunk, unsigned long long rows, unsigned long long row_offset, std::string &out) {
                         const unsigned long long int lo = iter_epoch + row_offset;
-                        scan_rows(rows_base, lo, lo + rows - 1, [&](unsigned long long int e, const char *row_ptr) {
+                        scan_rows(chunk, lo, lo + rows - 1, [&](unsigned long long int e, const char *row_ptr) {
                             XStoreWireEncode::EncodeQueryResponseEntry(out, e, row_ptr, layout);
                             return true;
                         });
@@ -1498,7 +1516,7 @@ XStore::RunState XStore::FindByValueRun(FindByValueJob &job, const std::function
             } else {
                 xstore::scanlock::ScanUnderReadLock(
                     target_file_path, mapped_base, first_offset, region_length, cfg_struct.rowlength(), iter_epoch - curr_ts.first_epoch,
-                    [&](const char *rows_base, unsigned long long rows, unsigned long long row_offset) {
+                    [&](xstore::scanlock::ChunkRows &chunk, unsigned long long rows, unsigned long long row_offset) {
                         // Between two scan chunks nothing is in flight: every earlier chunk's output is in chunk_buf or was emitted by after().
                         if (consumed_any && should_park()) {
                             parked = true;
@@ -1507,7 +1525,7 @@ XStore::RunState XStore::FindByValueRun(FindByValueJob &job, const std::function
                         }
                         consumed_any = true;
                         const unsigned long long int lo = iter_epoch + row_offset;
-                        return scan_rows(rows_base, lo, lo + rows - 1, emit_match);
+                        return scan_rows(chunk, lo, lo + rows - 1, emit_match);
                     },
                     [&] {
                         for (std::string &full : ready) emit_chunk(std::move(full), false);
