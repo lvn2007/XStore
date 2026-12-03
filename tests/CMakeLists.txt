@@ -53,6 +53,7 @@ add_executable(xstore_tests
         integration/XStoreFrozenReadTest.cpp
         integration/XStoreFrozenWriteTest.cpp
         integration/XStoreFrozenRestartTest.cpp
+        integration/XStoreAutoFreezerTest.cpp
 )
 target_link_libraries(xstore_tests PRIVATE GTest::gtest_main xstore_core ${CMAKE_DL_LIBS})
 

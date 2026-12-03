@@ -253,7 +253,9 @@ bool FreezeMap::Load() {
     // (count * 24 alone can wrap to a plausible size).
     bool ok = fstat(fd, &st) == 0 && st.st_size >= static_cast<off_t>(sizeof header) &&
               pread(fd, &header, sizeof header, 0) == static_cast<ssize_t>(sizeof header) && header.magic == FRZ_MAGIC && header.version == FRZ_VERSION &&
-              header.row_length == geometry_.row_length && header.parts == Geometry::PARTS && header.total_rows == total_rows_ &&
+              header.row_length == geometry_.row_length && header.parts == Geometry::PARTS &&
+              header.total_rows <= total_rows_ &&   // a file that grew since the save is fine (the frozen blocks lie inside the old size, the tail is raw); a smaller one was truncated
+
               header.count <= block_count_ && (static_cast<uint64_t>(st.st_size) - sizeof header) % sizeof(FrzEntry) == 0 &&
               header.count == (static_cast<uint64_t>(st.st_size) - sizeof header) / sizeof(FrzEntry);
     if (ok) {

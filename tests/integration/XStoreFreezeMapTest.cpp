@@ -372,6 +372,21 @@ TEST_F(FreezeMapFiles, AFrzOfAnotherFileSizeIsRejected) {
     EXPECT_FALSE(FreezeRegistry::Any());
 }
 
+// A year file that grew after its map was saved (a late write extended it) still loads: its frozen blocks are inside the old size, the new tail is raw.
+TEST_F(FreezeMapFiles, AFrzOfASmallerFileLoadsWhenTheFileGrew) {
+    {
+        auto map = FreezeRegistry::Instance().GetOrCreate(path, 1408, 40000);
+        map->SetFrozen(1, 777, 4);
+        ASSERT_TRUE(map->Save());
+    }
+    FreezeRegistry::Instance().Clear();
+    auto grown = FreezeRegistry::Instance().GetOrCreate(path, 1408, 80000);
+    ASSERT_TRUE(grown->Load());
+    EXPECT_TRUE(grown->IsFrozen(1));
+    EXPECT_FALSE(grown->IsFrozen(grown->block_count() - 1)) << "the new tail is raw";
+    EXPECT_GT(grown->block_count(), 40000u / grown->geometry().rows_per_part);
+}
+
 TEST_F(FreezeMapFiles, RebuildFromBlocksFindsTheImagesInTheDataFile) {
     const Geometry g = Geometry::For(1408);
     const uint64_t rows = g.rows_per_zone_block * 2;

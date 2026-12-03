@@ -1,5 +1,6 @@
 #include "include/Networking/ZMQ_Server.h"
 #include "include/XStore/XStore.h"
+#include "include/XStore/XStore_AutoFreezer.h"
 #include "include/XStore/XStore_ChunkPool.h"
 #include "include/XStore/XStore_DirLock.h"
 #include "include/XStore/XStore_FrozenFile.h"
@@ -287,6 +288,20 @@ int main(int argc, char *argv[]) {
         spdlog::info("[CONFIG] - XSTORE_FREEZE_MIN_SAVING = {} %", percent);
     }
 
+    // XSTORE_AUTO_FREEZE (0 or 1, default 0), XSTORE_AUTO_FREEZE_IDLE_SECONDS (3600), _DUTY_PERCENT (20), _INTERVAL_SECONDS (60): the automatic freezer
+    // (XStore_AutoFreezer.h). Anything malformed stops the start, as XSTORE_FREEZE_MIN_SAVING does.
+    xstore::frozen::AutoFreezeSettings auto_freeze;
+    {
+        std::string error;
+        if (!xstore::frozen::ParseAutoFreezeSettings(std::getenv("XSTORE_AUTO_FREEZE"), std::getenv("XSTORE_AUTO_FREEZE_IDLE_SECONDS"),
+                                                     std::getenv("XSTORE_AUTO_FREEZE_DUTY_PERCENT"), std::getenv("XSTORE_AUTO_FREEZE_INTERVAL_SECONDS"),
+                                                     auto_freeze, error)) {
+            spdlog::error("[CONFIG] - {}", error);
+            spdlog::default_logger()->flush();
+            exit(1);
+        }
+    }
+
     // Bootstrap XStore instance: its constructor is what actually starts
     // StartWalWriters (via a process-wide once_flag) and runs InitDB for
     // data_store_dir -- neither is called directly from main.cpp elsewhere.
@@ -313,6 +328,9 @@ int main(int argc, char *argv[]) {
     XStore::SetBitmapBuildEnabled(program.get<bool>("--bitmap-build"));
     spdlog::info("[BOOT] - Bitmap build {} (--bitmap-build)", program.get<bool>("--bitmap-build") ? "ON" : "off");
     XStore::StartBitmapBuildThread(bootstrap_store->data_store_dir);
+    spdlog::info("[BOOT] - Automatic freezer {} (XSTORE_AUTO_FREEZE; idle {} s, duty {} %, pass every {} s)", auto_freeze.enabled ? "ON" : "off",
+                 auto_freeze.idle_seconds, auto_freeze.duty_percent, auto_freeze.interval_seconds);
+    xstore::frozen::StartAutoFreezerThread(bootstrap_store->data_store_dir, auto_freeze);
 
     // Spin ZMQ Server. Returns after a stop signal, once the workers have
     // drained (or the drain timeout hit).
@@ -332,6 +350,7 @@ int main(int argc, char *argv[]) {
 
     // Server quiescent: no request can mutate data from here on. The
     // bitmap build thread is stopped first so it cannot re-dirty an index.
+    xstore::frozen::StopAutoFreezerThread();   // before the WAL writers stop: no freeze may be running then
     XStore::StopBitmapBuildThread();
     XStore::Shutdown();
     spdlog::info("[SHUTDOWN] - Clean shutdown complete");
