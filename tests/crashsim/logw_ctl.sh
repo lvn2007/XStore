@@ -13,7 +13,7 @@ detach() { for f in "$@"; do [ -f $D/$f ] && { losetup -d "$(cat $D/$f)" 2>/dev/
 case "$1" in
 setup)
   modprobe dm_log_writes || exit 1
-  mkdir -p $D $MNT; rm -f $D/data.img $D/log.img $D/base.img
+  mkdir -p $D $MNT; chown ubuntu:ubuntu $D; rm -f $D/data.img $D/log.img $D/base.img   # replay.py runs unprivileged and writes there
   truncate -s 6G $D/data.img; truncate -s 40G $D/log.img
   mkfs.ext4 -q -F $D/data.img || exit 1
   cp --sparse=always $D/data.img $D/base.img

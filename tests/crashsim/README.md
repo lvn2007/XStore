@@ -8,11 +8,14 @@ fsck + mount + server restart (WAL replay). Needs root on the server host, `dm_l
 |---|---|
 | `logw_ctl.sh` | server host: 6 GB ext4 image on loop -> dm-log-writes (log on a 40 GB image), mount, finish, mount a replayed image, teardown (idempotent, never kills anything) |
 | `mark_loop.sh` | server host, root: a `t<epoch_ms>` mark into the dm log every ~20 ms |
-| `replay.py` | parses the dm-log-writes format and writes crash states (A, B, C0, C1) per mark as sparse images; `replay.py info <log>` summarises a log |
+| `replay.py` | parses the dm-log-writes format and writes crash states (A, B, C0, C1) per target as sparse images; a target is a mark time in ms or `i<entry>` (cut just before that log entry); `replay.py points <log>` lists the entries that can be cut at (flushes and marks); `replay.py info <log>` summarises a log |
+| `replay_selftest.py` | checks `replay.py` on a hand-made log (no root, no device) |
 | `logw_run.py` | orchestrator, run from a workstation: `logw_run.py <out> <name> <head\|new\|old> <rows list> <seconds> <K points> [SYNC\|ASYNC]` (hosts, paths and binaries are constants at its top; `XS_SSH` is the ssh command, called as `<cmd> <host> '<remote command>'`) |
 
 States per crash point (mark time `t`): A = every write logged before the mark; B = only writes up to the last FLUSH/FUA (the
-unflushed ones are lost); C0/C1 = B plus a random half (seeded) of the writes in flight. Required to be present: every call
+unflushed ones are lost); C0/C1 = B plus a random half (seeded) of the writes in flight (never past the next flush: the
+committed tool did until 2026-12-05, which could build states no drive can hold). dm-log-writes logs a plain write only once a flush
+has covered it, so at a mark nothing earlier is unflushed (A equals B there). Required to be present: every call
 acked at least 100 ms before `t` (client and server clocks are NTP-synced). The run ends with a negative control, the earliest
 state checked against ALL acks, which must report missing calls.
 
@@ -23,6 +26,25 @@ before nothing is missing.
 
 Not modelled: writes torn inside one bio, reordering across a flush boundary.
 Results and method notes: TODO.md, entry "Validate durability on real hardware".
+
+## Freeze/thaw crash replay (`freeze_run.py`)
+
+Power cuts during cold-block compression. The client (`tests/perf/XStoreZmqFreezeCrashClient.cpp`, target `xstore_zmq_freeze_client`)
+loads versioned rows, then loops: freeze all, SYNC rewrites into frozen blocks, thaw, SYNC rewrites into the thawed blocks, pause.
+`freeze_run.py <out> <server variant> <run seconds> <cuts per kind>` cuts the log at disk flushes inside the freeze, write and thaw
+calls and at moments in the pauses; each cut gives states B, C0, C1, A. After fsck, mount and restart, every row must hold a version
+at least as new as the last one acked 100 ms before the cut, and the server must log no error. The summary also counts the
+"Redid an interrupted freeze/thaw" lines (zero means no cut landed inside an operation) and runs the negative control.
+Same prerequisites and `XS_SSH` as `logw_run.py`; it cannot overlap a `logw_run.py` or `fault_run.py` run.
+
+To check that the test can fail at all, run it on server builds with one flush removed from `XStore_FrozenFile.cpp` (journal write,
+frozen data, journal clear); never commit those. A mutant that loses nothing means this test cannot detect that omission, not that
+the flush is unneeded: ext4 commits its metadata journal on later fsyncs, which can carry the skipped work along.
+
+Measured 2026-12-05 (`freeze_run.py <out> <variant> 120 15`, 240 states per build): normal build 0 failed; without the data flush 60
+(every cut inside a freeze); without the journal-write flush 100; without the journal-clear flush 56 (acked rows silently older, mostly
+cuts in the pauses). About 38 minutes per build. In the normal-build run only 23 of 60 cuts had writes in flight; at the others all four
+states are the same image. Not covered: undo-path flushes, a thaw's punched zero pages, a second power cut during recovery.
 
 ## I/O-error injection (`fault_run.py`, `fault_ctl.sh`)
 

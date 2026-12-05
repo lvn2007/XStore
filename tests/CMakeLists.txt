@@ -187,6 +187,12 @@ add_executable(xstore_zmq_fault_client
 target_include_directories(xstore_zmq_fault_client PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(xstore_zmq_fault_client PRIVATE xstore_network)
 
+# xstore_zmq_freeze_client: the client of the freeze/thaw crash-replay run (tests/crashsim/freeze_run.py). Not part of any test run.
+add_executable(xstore_zmq_freeze_client
+        perf/XStoreZmqFreezeCrashClient.cpp
+)
+target_link_libraries(xstore_zmq_freeze_client PRIVATE xstore_network)
+
 # xstore_zmq_mixed_client: SYNC scattered BatchInserts next to random point reads, from another machine (see the file header).
 add_executable(xstore_zmq_mixed_client
         perf/XStoreZmqMixedClient.cpp
