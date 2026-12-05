@@ -162,7 +162,7 @@ void ZoneMapFile::EvictIfOverCapacity() {
 }
 
 void ZoneMapFile::UpdateRow(uint64_t row_index, const std::vector<ZoneMapObservation> &observations, uint32_t pad_to) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     // Not rebuilding: this one compare. A keep-old rebuild updates the old index first (it gets every writer call). A
     // running rebuild folds this row later, from the data file, unless a parallel group already folded it.
     if (frontier_ != kNoRebuild) [[unlikely]] {
@@ -173,7 +173,7 @@ void ZoneMapFile::UpdateRow(uint64_t row_index, const std::vector<ZoneMapObserva
 }
 
 void ZoneMapFile::RebuildFoldRow(uint64_t row_index, const std::vector<ZoneMapObservation> &observations, uint32_t pad_to) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     if (frontier_ == kNoRebuild || row_index < frontier_) return; // not rebuilding, or already folded
     UpdateRowLocked(row_index, observations, pad_to);
 }
@@ -193,7 +193,7 @@ void ZoneMapFile::UpdateRowLocked(uint64_t row_index, const std::vector<ZoneMapO
 }
 
 void ZoneMapFile::UpdateRows(const ZoneMapFoldView &view) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     if (frontier_ != kNoRebuild) [[unlikely]] { // same rules as UpdateRow, row by row
         if (old_ != nullptr) old_->UpdateRows(view);
         static_cast<void>(FoldBatchLocked(view, [this](uint64_t row) { return row < frontier_ || fold_.FoldedEnd(row) > row; }));
@@ -203,7 +203,7 @@ void ZoneMapFile::UpdateRows(const ZoneMapFoldView &view) {
 }
 
 bool ZoneMapFile::RebuildFoldRows(const ZoneMapFoldBatch &batch) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     if (frontier_ == kNoRebuild) return true;
     return FoldBatchLocked(batch.View(), [this](uint64_t row) { return row >= frontier_; }); // below F: already folded
 }
@@ -311,7 +311,7 @@ bool ZoneMapFile::WriteBlock(uint64_t block_index, const CachedBlock &block) {
 
 bool ZoneMapFile::NeedsOverwriteCheck(uint64_t first_row, uint64_t row_count) {
     if (row_count == 0) return false;
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     if (frontier_ != kNoRebuild) [[unlikely]] return NeedsOverwriteCheckRebuildingLocked(first_row, row_count);
     if (header_.tracked_column_count == 0) return false; // nothing is ever folded
     return BlocksNeedOverwriteCheck(first_row, first_row + row_count - 1);
@@ -361,7 +361,7 @@ void ZoneMapFile::ForEachWriterRun(uint64_t first_row, uint64_t last_row, Fn &&f
 }
 
 void ZoneMapFile::MarkInexact(uint64_t first_row, uint64_t last_row) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     if (old_ != nullptr) old_->MarkInexact(first_row, last_row);
     MarkInexactLocked(first_row, last_row);
 }
@@ -407,7 +407,7 @@ void ZoneMapFile::MarkInexactRunLocked(uint64_t first_row, uint64_t last_row) {
 }
 
 bool ZoneMapFile::DeleteRows(uint64_t first_row, uint64_t last_row, const std::function<bool()> &punch_data) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     // The data punch, run exactly once: through the old index of a keep-old rebuild, which flags and resets its own
     // blocks around it (it runs once on every path of DeleteRows). This file's own steps keep their order around it.
     const auto punch = [&] { return old_ != nullptr ? old_->DeleteRows(first_row, last_row, punch_data) : punch_data(); };
@@ -453,22 +453,22 @@ bool ZoneMapFile::DeleteRows(uint64_t first_row, uint64_t last_row, const std::f
 }
 
 uint64_t ZoneMapFile::MarkWritesForTests() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     return mark_writes_;
 }
 
 bool ZoneMapFile::BlockInexact(uint64_t block_index) {
     if (pending_ && pending_->IsPending(block_index)) return true;   // its entries miss the rows not folded yet
-    auto stats = TryGetBlockStats(block_index);
-    return stats.has_value() && !stats->empty() && ZoneMapEntryInexact((*stats)[0]);
+    const auto entry = TryGetBlockEntry(block_index, 0);
+    return entry.has_value() && ZoneMapEntryInexact(*entry);
 }
 
 std::optional<std::vector<ZoneMapEntry>> ZoneMapFile::TryGetBlockStats(uint64_t block_index) {
     if (pending_ && pending_->IsPending(block_index)) return std::nullopt;   // outstanding index update: scan
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock lock(mutex_);
     if ((block_index + 1) * header_.rows_per_block > frontier_) { // not rebuilt yet
         if (old_ == nullptr) return std::nullopt;
-        ++served_from_old_;
+        served_from_old_.fetch_add(1, std::memory_order_relaxed);
         return old_->TryGetBlockStats(block_index); // the old width: callers check column < size()
     }
     auto cached = cache_.find(block_index);
@@ -487,6 +487,24 @@ std::optional<std::vector<ZoneMapEntry>> ZoneMapFile::TryGetBlockStats(uint64_t 
     return entries;
 }
 
+std::optional<ZoneMapEntry> ZoneMapFile::TryGetBlockEntry(uint64_t block_index, uint32_t column) {
+    if (pending_ && pending_->IsPending(block_index)) return std::nullopt;   // outstanding index update: scan
+    std::shared_lock lock(mutex_);
+    if ((block_index + 1) * header_.rows_per_block > frontier_) { // not rebuilt yet
+        if (old_ == nullptr) return std::nullopt;
+        served_from_old_.fetch_add(1, std::memory_order_relaxed);
+        return old_->TryGetBlockEntry(block_index, column); // at the old width
+    }
+    if (column >= header_.tracked_column_count) return std::nullopt;
+    const auto cached = cache_.find(block_index);
+    if (cached != cache_.end()) return cached->second.entries[column];
+    ZoneMapEntry entry{};
+    const ssize_t read_bytes = pread(fd_, &entry, sizeof(entry), BlockFileOffset(block_index) + static_cast<off_t>(column * sizeof(entry)));
+    // 0 bytes: past the end of the file, a never-touched block -- the zeroed entry is the true answer.
+    if (read_bytes != 0 && read_bytes != static_cast<ssize_t>(sizeof(entry))) return std::nullopt;
+    return entry;
+}
+
 void ZoneMapFile::MarkDirtyOnDisk() {
     header_.dirty = 1;
     if (pwrite(fd_, &header_, sizeof(header_), 0) == static_cast<ssize_t>(sizeof(header_)) && fdatasync(fd_) == 0) {
@@ -501,12 +519,12 @@ void ZoneMapFile::MarkDirtyOnDisk() {
 }
 
 void ZoneMapFile::MarkDirty() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     EnsureDirtyOnDisk();
 }
 
 bool ZoneMapFile::MarkClean() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     if (frontier_ != kNoRebuild) return false; // half-built: must stay dirty
     if (fdatasync(fd_) != 0) return false;
     if (!dirty_on_disk_ && header_.dirty == 0) return true; // dirty=1 may be on disk unsynced (new file, failed mark)
@@ -520,12 +538,12 @@ bool ZoneMapFile::MarkClean() {
 }
 
 bool ZoneMapFile::BeginRebuild(uint32_t new_tracked_column_count) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     return BeginRebuildLocked(new_tracked_column_count);
 }
 
 BeginRebuildResult ZoneMapFile::BeginLiveRebuild(uint32_t new_tracked_column_count) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     if (frontier_ != kNoRebuild) return BeginRebuildResult::kAlreadyRebuilding; // another builder owns it: touch nothing
     return BeginKeepOldLocked(new_tracked_column_count) ? BeginRebuildResult::kStarted : BeginRebuildResult::kFailed;
 }
@@ -611,24 +629,24 @@ bool ZoneMapFile::BeginRebuildLocked(uint32_t new_tracked_column_count) {
 }
 
 void ZoneMapFile::EnterUntrustedRebuildState() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     if (frontier_ != kNoRebuild) return;
     frontier_ = 0;
     rebuilding_.store(true, std::memory_order_release);
 }
 
 void ZoneMapFile::AdvanceFrontier(uint64_t new_frontier) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     if (frontier_ != kNoRebuild && new_frontier > frontier_) frontier_ = new_frontier;
 }
 
 void ZoneMapFile::SetLiveFoldGroups(uint64_t group_rows, uint64_t total_rows) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     if (frontier_ != kNoRebuild) fold_.Reset(group_rows, total_rows);
 }
 
 uint64_t ZoneMapFile::MarkFolded(uint64_t begin, uint64_t end) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     if (frontier_ == kNoRebuild || !fold_.Active()) return frontier_;
     const uint64_t watermark = fold_.MarkFolded(begin, end);
     if (watermark > frontier_) frontier_ = watermark;
@@ -636,7 +654,7 @@ uint64_t ZoneMapFile::MarkFolded(uint64_t begin, uint64_t end) {
 }
 
 bool ZoneMapFile::FinishRebuild() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     if (frontier_ == kNoRebuild) return true;
     EnsureDirtyOnDisk();
     if (!dirty_on_disk_) {
@@ -652,7 +670,7 @@ bool ZoneMapFile::FinishRebuild() {
 }
 
 uint64_t ZoneMapFile::DirtyMarkWritesForTests() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard lock(mutex_);
     return dirty_mark_writes_;
 }
 

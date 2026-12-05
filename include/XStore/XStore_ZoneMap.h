@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include "include/DataStructs/WriterPreferredMutex.h"
 #include "include/XStore/XStore_Tunables.h"
 
 namespace xstore {
@@ -84,6 +85,7 @@ static_assert(offsetof(ZoneMapFileHeader, dirty) == 12);
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -273,13 +275,10 @@ public:
     // Width of the old index a keep-old rebuild still serves blocks from; 0 when none. Lock-free.
     [[nodiscard]] uint32_t OldWidth() const { return old_width_.load(std::memory_order_acquire); }
     // Test-visible: TryGetBlockStats calls answered from the old index of a keep-old rebuild.
-    [[nodiscard]] uint64_t ServedFromOldForTests() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return served_from_old_;
-    }
+    [[nodiscard]] uint64_t ServedFromOldForTests() const { return served_from_old_.load(std::memory_order_relaxed); }
     // Test-visible: block_index as the old index of a keep-old rebuild has it (nullopt without one).
     [[nodiscard]] std::optional<std::vector<ZoneMapEntry>> OldBlockStatsForTests(uint64_t block_index) {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         if (old_ == nullptr) return std::nullopt;
         return old_->TryGetBlockStats(block_index);
     }
@@ -317,7 +316,7 @@ public:
 
     // Test-visible: whether a writer of row_index updates this index (below F, or in a folded group prefix).
     [[nodiscard]] bool WriterUpdatesRowForTests(uint64_t row_index) const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         return row_index < frontier_ || fold_.FoldedEnd(row_index) > row_index;
     }
 
@@ -332,7 +331,7 @@ public:
 
     // Test-visible: the rebuild frontier F (kNoRebuild when no rebuild runs).
     [[nodiscard]] uint64_t FrontierForTests() const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         return frontier_;
     }
 
@@ -383,6 +382,10 @@ public:
     // update is outstanding, see PendingMap); callers scan it.
     std::optional<std::vector<ZoneMapEntry>> TryGetBlockStats(uint64_t block_index);
 
+    // TryGetBlockStats for one column, as queries need it: reads that column's entry only, with no allocation. nullopt
+    // as above, and for a column at or past the tracked width. Lookups run concurrently with each other.
+    std::optional<ZoneMapEntry> TryGetBlockEntry(uint64_t block_index, uint32_t column);
+
     ~ZoneMapFile();
 
     // The rows of this year file whose index update is outstanding (nullptr = none are ever pending, e.g. a file
@@ -396,7 +399,7 @@ public:
 
     // Locked: BeginRebuild changes the width of a live object.
     [[nodiscard]] uint32_t TrackedColumnCount() const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::shared_lock lock(mutex_);
         return header_.tracked_column_count;
     }
 
@@ -477,10 +480,11 @@ private:
     // GetOrOpenZoneMap hands out a ZoneMapFile& to one shared, process-wide
     // instance per (db,year) -- every server worker thread touching the
     // same DB/year concurrently calls UpdateRow/TryGetBlockStats on this
-    // SAME object. Guards cache_/lru_order_/fd_ against exactly that.
-    mutable std::mutex mutex_;
+    // SAME object. Guards cache_/lru_order_/fd_ against exactly that. Lookups take it shared (they only read);
+    // everything else takes it exclusive, and a waiting writer goes before new readers.
+    mutable xstore::WriterPreferredMutex mutex_;
     // Appended last so every older member keeps its offset (hot-path layout unchanged by keep-old).
-    uint64_t served_from_old_ = 0;
+    std::atomic<uint64_t> served_from_old_{0};
     std::string path_;                    // set by Open; the keep-old begin creates path_ + ".new"
     std::unique_ptr<ZoneMapFile> old_;    // keep-old rebuild only: the old index, until FinishRebuild (under mutex_)
     std::atomic<uint32_t> old_width_{0};  // old_'s width, 0 without old_; written under mutex_, read without it

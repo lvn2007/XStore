@@ -327,9 +327,9 @@ void XStore::ScanSegmentWithZoneMapPruning(const std::string &db_base_path, unsi
 
         // Under the scan chunk's READ lock (callers run only inside WalkYearSpan's ScanUnderReadLock callback), so a writer
         // of these rows has marked them pending first; tested by IndexerQueryTest.QueriesDuringInsertsMatchAScanOracle.
-        auto stats = zmap.TryGetBlockStats(block);
-        if (stats.has_value() && column_idx < stats->size()) {
-            const ZoneMapEntry &e = (*stats)[column_idx];
+        const auto stats = zmap.TryGetBlockEntry(block, column_idx);
+        if (stats.has_value()) {
+            const ZoneMapEntry &e = *stats;
             if (e.valid_count == 0) continue; // block has no numeric values for this column at all -- skip
             if (should_skip_block(e)) continue; // zone map proves this block can't improve on best_value
         }
@@ -371,9 +371,9 @@ void XStore::AccumulateSegmentWithZoneMapPushdown(const std::string &db_base_pat
         // An inexact block (a folded row was overwritten or deleted) still counts the old row: scan it.
         // Under the scan chunk's READ lock (callers run only inside WalkYearSpan's ScanUnderReadLock callback), so a writer
         // of these rows has marked them pending first; tested by IndexerQueryTest.QueriesDuringInsertsMatchAScanOracle.
-        auto stats = zmap.TryGetBlockStats(block);
-        if (block_fully_in_range && stats.has_value() && column_idx < stats->size() && !ZoneMapEntryInexact((*stats)[column_idx])) {
-            const ZoneMapEntry &e = (*stats)[column_idx];
+        const auto stats = block_fully_in_range ? zmap.TryGetBlockEntry(block, column_idx) : std::nullopt;
+        if (stats.has_value() && !ZoneMapEntryInexact(*stats)) {
+            const ZoneMapEntry &e = *stats;
             sum_out += e.sum_value;
             valid_count_out += e.valid_count;
             if (sum_sq_out) *sum_sq_out += e.sum_sq_value;
@@ -412,9 +412,9 @@ void XStore::ScanSegmentForExistence(const std::string &db_base_path, unsigned s
 
         // Under the scan chunk's READ lock (callers run only inside WalkYearSpan's ScanUnderReadLock callback), so a writer
         // of these rows has marked them pending first; tested by IndexerQueryTest.QueriesDuringInsertsMatchAScanOracle.
-        auto stats = zmap.TryGetBlockStats(block);
-        if (stats.has_value() && column_idx < stats->size()) {
-            const ZoneMapEntry &e = (*stats)[column_idx];
+        const auto stats = zmap.TryGetBlockEntry(block, column_idx);
+        if (stats.has_value()) {
+            const ZoneMapEntry &e = *stats;
             if (e.valid_count == 0) {
                 // valid_count==0 covers the block's WHOLE extent, so it's
                 // safe to skip regardless of how much of the block the
@@ -486,9 +486,9 @@ void XStore::ScanSegmentForOhlc(const std::string &db_base_path, unsigned short 
         // An inexact block's first/last/min/max may describe overwritten or deleted rows: scan it.
         // Under the scan chunk's READ lock (callers run only inside WalkYearSpan's ScanUnderReadLock callback), so a writer
         // of these rows has marked them pending first; tested by IndexerQueryTest.QueriesDuringInsertsMatchAScanOracle.
-        auto stats = zmap.TryGetBlockStats(block);
-        if (block_fully_in_range && stats.has_value() && column_idx < stats->size() && !ZoneMapEntryInexact((*stats)[column_idx])) {
-            const ZoneMapEntry &e = (*stats)[column_idx];
+        const auto stats = block_fully_in_range ? zmap.TryGetBlockEntry(block, column_idx) : std::nullopt;
+        if (stats.has_value() && !ZoneMapEntryInexact(*stats)) {
+            const ZoneMapEntry &e = *stats;
             if (e.valid_count == 0) continue; // no numeric data anywhere in this block -- skip
 
             if (!open_set_out) {

@@ -8,12 +8,14 @@
 #include "include/XStore/XStore_WalRing.h"
 #include "include/XStore/XStore_WalCheckpoint.h"
 #include "include/DataStructs/FileRangeLock.h"
+#include "include/DataStructs/WriterPreferredMutex.h"
 #include "include/DataStructs/TimeStruct.h"
 #include "XStoreSyscallFault.h"
 #include "XStoreTestSupport.h"
 #include <cstdio>
 #include <cstring>
 #include <optional>
+#include <shared_mutex>
 #include <random>
 #include <mutex>
 #include <unordered_set>
@@ -3771,3 +3773,68 @@ TEST_F(XStoreZoneMapTest, RebuiltCatIdxBloomEqualsLiveBuiltBloomForRowsWithUnset
 }
 
 } // namespace
+
+// The one-column lookup the aggregates use must answer exactly what the full-block read answers.
+TEST(ZoneMapFileTest, BlockEntryMatchesTheFullBlockReadColumnByColumn) {
+    ScratchDir scratch("zone_map_block_entry");
+    const std::string path = (scratch.test_root / "2024.zmap").string();
+    ZoneMapFile zmap;
+    ASSERT_TRUE(zmap.Open(path, /*row_length=*/64, /*tracked_column_count=*/4));
+    zmap.UpdateRow(0, {{0, 5.0, true}, {1, 7.0, true}}, 4);
+    zmap.UpdateRow(1, {{0, -3.0, true}, {1, 9.0, true}}, 4);
+
+    const auto expect_same = [](ZoneMapFile &map, uint64_t block, uint32_t width) {
+        const auto full = map.TryGetBlockStats(block);
+        ASSERT_TRUE(full.has_value());
+        ASSERT_EQ(full->size(), width);
+        for (uint32_t column = 0; column < width; ++column) {
+            const auto entry = map.TryGetBlockEntry(block, column);
+            ASSERT_TRUE(entry.has_value()) << "block " << block << " column " << column;
+            EXPECT_EQ(std::memcmp(&*entry, &(*full)[column], sizeof(ZoneMapEntry)), 0) << "block " << block << " column " << column;
+        }
+        EXPECT_FALSE(map.TryGetBlockEntry(block, width).has_value()) << "past the tracked width";
+    };
+
+    expect_same(zmap, 0, 4);   // from the write cache
+    ZoneMapFile reopened;
+    ASSERT_TRUE(reopened.Open(path, 64, 4));
+    expect_same(reopened, 0, 4);   // from disk
+    expect_same(reopened, 7, 4);   // never written, past the end of the file
+    EXPECT_EQ(reopened.TryGetBlockEntry(7, 0)->valid_count, 0u);
+    EXPECT_DOUBLE_EQ(reopened.TryGetBlockEntry(0, 1)->sum_value, 16.0);
+
+    zmap.MarkInexact(0, 0);
+    EXPECT_TRUE(ZoneMapEntryInexact(*zmap.TryGetBlockEntry(0, 1)));
+
+    // A keep-old rebuild answers unfinished blocks from the old index, at the old width.
+    ASSERT_EQ(zmap.BeginLiveRebuild(8), BeginRebuildResult::kStarted);
+    const uint64_t served = zmap.ServedFromOldForTests();
+    EXPECT_DOUBLE_EQ(zmap.TryGetBlockEntry(0, 1)->sum_value, 16.0);
+    EXPECT_FALSE(zmap.TryGetBlockEntry(0, 5).has_value()) << "the old index is 4 wide";
+    EXPECT_GT(zmap.ServedFromOldForTests(), served);
+
+    // A rebuild with no old index to answer from: scan.
+    ZoneMapFile untrusted;
+    ASSERT_TRUE(untrusted.Open((scratch.test_root / "2025.zmap").string(), 64, 4));
+    untrusted.EnterUntrustedRebuildState();
+    EXPECT_FALSE(untrusted.TryGetBlockEntry(0, 0).has_value());
+}
+
+// Zone-map lookups share this lock. std::shared_mutex (glibc) would let a stream of them starve every insert.
+TEST(WriterPreferredMutexTest, ReadersShareButAWaitingWriterShutsNewReadersOut) {
+    xstore::WriterPreferredMutex mutex;
+    std::shared_lock reader(mutex);
+    ASSERT_TRUE(mutex.try_lock_shared()) << "readers share";
+    mutex.unlock_shared();
+
+    std::thread writer([&] { std::lock_guard lock(mutex); });
+    bool shut_out = false;
+    for (const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+         !shut_out && std::chrono::steady_clock::now() < deadline; std::this_thread::yield()) {
+        if (mutex.try_lock_shared()) mutex.unlock_shared();
+        else shut_out = true;
+    }
+    EXPECT_TRUE(shut_out) << "a new reader got in past a waiting writer";
+    reader.unlock();
+    writer.join();
+}
