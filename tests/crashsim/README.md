@@ -35,6 +35,8 @@ loads versioned rows, then loops: freeze all, SYNC rewrites into frozen blocks, 
 calls and at moments in the pauses; each cut gives states B, C0, C1, A. After fsck, mount and restart, every row must hold a version
 at least as new as the last one acked 100 ms before the cut, and the server must log no error. The summary also counts the
 "Redid an interrupted freeze/thaw" lines (zero means no cut landed inside an operation) and runs the negative control.
+A fifth kind, `removal`, cuts the first flushes of the write that follows a freeze: its first thaw removes `<year>.frz`, which must be
+durably gone before the journal is cleared (a build that removes it afterwards must fail).
 Same prerequisites and `XS_SSH` as `logw_run.py`; it cannot overlap a `logw_run.py` or `fault_run.py` run.
 
 To check that the test can fail at all, run it on server builds with one flush removed from `XStore_FrozenFile.cpp` (journal write,

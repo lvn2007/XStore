@@ -757,6 +757,8 @@ void XStore::Shutdown() {
     // dirtied since the previous cycle (by path, throwaway fd) and advances each ring's
     // checkpoint to its head.
     StopWalWriters();
+    // Thaws remove a year's .frz (XStore_FrozenFile.cpp); written back here so a clean restart loads it instead of reading every block.
+    xstore::frozen::FreezeRegistry::Instance().SaveRemovedFrz();
     // The writers are joined, so no hint arrives any more: let the indexer fold what is queued (bounded). A pool that
     // never started returns at once.
     const std::chrono::milliseconds drain_bound(g_indexer_drain_bound_ms.load(std::memory_order_relaxed));

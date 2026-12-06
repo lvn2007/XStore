@@ -127,6 +127,20 @@ TEST_F(XStoreFrozenRestartTest, ADamagedFrzFileIsRebuiltFromTheBlocks) {
     ExpectAllProbesEqual();
 }
 
+// Thaws remove the .frz; a clean shutdown writes it back, so the next start loads it instead of reading every block.
+TEST_F(XStoreFrozenRestartTest, ACleanShutdownWritesBackTheFrzAThawRemoved) {
+    FreezeFrozenDb();
+    const uint64_t frozen = FrozenBlocksOf(YearFile("FROZENDB"));
+    ASSERT_NE(SyncInsert(5000, -1.0).find("[INFO]"), std::string::npos);   // thaws one block
+    ASSERT_EQ(FrozenBlocksOf(YearFile("FROZENDB")), frozen - 1);
+    ASSERT_FALSE(fs::exists(FrozenDbFile("2020.frz")));
+    XStore::Shutdown();
+    EXPECT_TRUE(fs::exists(FrozenDbFile("2020.frz")));
+    RestartStore();   // its Shutdown() is then a no-op
+    EXPECT_EQ(FrozenBlocksOf(YearFile("FROZENDB")), frozen - 1);
+    EXPECT_EQ(FirstColumn(5000), -1.0);
+}
+
 TEST_F(XStoreFrozenRestartTest, ADatabaseThatWasNeverFrozenIsNotScannedAtStartUp) {
     ASSERT_FALSE(fs::exists(FrozenDbFile("frozen.marker")));
     RestartStore();

@@ -320,6 +320,20 @@ TEST_F(FreezeMapFiles, TheMarkerAndTheFrzCanBeManagedOnTheirOwn) {
     EXPECT_FALSE(fs::exists(FreezeMap::FrzPath(nowhere)));
 }
 
+TEST_F(FreezeMapFiles, ARemovedFrzIsRememberedUntilTheNextSave) {
+    auto map = FreezeRegistry::Instance().GetOrCreate(path, 1408, 40000);
+    EXPECT_FALSE(map->frz_removed()) << "nothing is known at first";
+    map->SetFrozen(1, 777, 1);
+    ASSERT_TRUE(map->Save());
+    ASSERT_TRUE(map->RemoveFrz());
+    EXPECT_TRUE(map->frz_removed());
+    ASSERT_TRUE(map->Save());
+    EXPECT_FALSE(map->frz_removed());
+    map->SetRaw(1, 2);
+    ASSERT_TRUE(map->Save());   // nothing frozen: Save removes the file
+    EXPECT_TRUE(map->frz_removed());
+}
+
 TEST_F(FreezeMapFiles, AZeroRowLengthMakesAnEmptyMap) {
     auto map = FreezeRegistry::Instance().GetOrCreate(path, 0, 40000);
     EXPECT_EQ(map->block_count(), 0u);

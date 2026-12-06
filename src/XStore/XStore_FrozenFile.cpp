@@ -237,7 +237,11 @@ JournalWriteResult JournalWrite(const FreezeMap &map, Kind kind, uint64_t block,
     // Built before the file is touched: nothing allocates once a whole record is on disk.
     const std::string path = JournalPath(map.data_path());
     const std::string dir = std::filesystem::path(path).parent_path().string();
-    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);   // never O_TRUNC: look first
+    int fd = open(path.c_str(), O_RDWR | O_CLOEXEC);   // never O_TRUNC: look first
+    if (fd < 0 && errno == ENOENT) {
+        map.set_journal_synced(false);   // a new directory entry
+        fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    }
     if (fd < 0) return JournalWriteResult::kNotWritten;
     const auto finish = [&fd](JournalWriteResult result) {
         const int err = errno;
@@ -279,7 +283,10 @@ JournalWriteResult JournalWrite(const FreezeMap &map, Kind kind, uint64_t block,
         no_memory = JournalWriteResult::kSyncFailed;   // the record is whole
         if (Fail(FaultPoint::kJournalSync) || fdatasync(fd) != 0) return finish(JournalWriteResult::kSyncFailed);
         finish(JournalWriteResult::kOk);
-        return Fail(FaultPoint::kJournalSync) || !walring::FsyncDirectory(dir) ? JournalWriteResult::kSyncFailed : JournalWriteResult::kOk;
+        if (map.journal_synced()) return JournalWriteResult::kOk;
+        if (Fail(FaultPoint::kJournalSync) || !walring::FsyncDirectory(dir)) return JournalWriteResult::kSyncFailed;
+        map.set_journal_synced(true);
+        return JournalWriteResult::kOk;
     } catch (const std::bad_alloc &) {
         errno = ENOMEM;
         return finish(no_memory);
@@ -288,8 +295,7 @@ JournalWriteResult JournalWrite(const FreezeMap &map, Kind kind, uint64_t block,
 
 // Durable on return, and called while the block's WRITE lock is still held. A clear that was not durable could let a crash redo an old record: a
 // completed thaw redone after a later write put new, acknowledged rows (and a checkpoint advanced the WAL past them) into the same block would overwrite
-// them with the pre-write rows, and nothing could replay them. No test shows this: the in-process crash-step tests keep the page cache, and
-// tests/crashsim (needs root) has no freeze/thaw scenario. Verified by argument only.
+// them with the pre-write rows, and nothing could replay them. tests/crashsim/freeze_run.py shows it: a build without this sync loses rows.
 bool JournalClear(const std::string &data_path) {
     if (Fail(FaultPoint::kJournalClear)) return false;
     const int fd = open(JournalPath(data_path).c_str(), O_WRONLY | O_CLOEXEC);
@@ -338,14 +344,24 @@ bool ClearOrFailStop(FreezeMap &map, uint64_t block, const char *what) {
 
 // The .frz is a cache of the blocks: a failed save removes it durably and start-up rebuilds from the blocks (frozen.marker says to). A failed directory
 // sync is not retried, and a removal that fails leaves a stale .frz: both fail-stop.
-bool SaveOrForget(FreezeMap &map, uint64_t block, uint64_t as_raw) {
+bool SaveOrForget(FreezeMap &map, uint64_t block) {
     bool dir_sync_failed = false;
-    if (!Fail(FaultPoint::kSave) && map.Save(as_raw, &dir_sync_failed)) return true;
+    if (!Fail(FaultPoint::kSave) && map.Save(&dir_sync_failed)) return true;
     if (!dir_sync_failed && map.RemoveFrz(&dir_sync_failed)) {
         spdlog::warn("[FREEZE] - Could not save the freeze map of {}; removed it, the next start rebuilds it from the blocks", map.data_path());
         return true;
     }
     FailStop(map, block, "freeze map save", errno);
+    return false;
+}
+
+// A thaw removes the .frz instead of rewriting it: start-up rebuilds a missing one from the blocks under frozen.marker. It must be durably gone
+// before the journal is cleared (one that survived and lists the block frozen would read its raw rows as a damaged image), so a failure is
+// fail-stop. Nothing to do when this map removed it and has not saved since.
+bool RemoveFrzForThaw(FreezeMap &map, uint64_t block) {
+    if (map.frz_removed()) return true;
+    if (!Fail(FaultPoint::kThawRemove) && map.EnsureMarker() && map.RemoveFrz()) return true;
+    FailStop(map, block, "freeze map removal", errno);
     return false;
 }
 
@@ -417,11 +433,15 @@ bool UndoThaw(int fd, const Geometry &g, uint64_t block, const std::string &imag
     return fdatasync(fd) == 0;
 }
 
-// After the data file is synced: publish a freeze, save the map, clear the journal, then publish a thaw (D1: SetRaw only after the clear; the save
-// before it already lists the block raw). False: fail-stopped.
+// After the data file is synced: publish a freeze and save the map (a thaw removes the file instead), clear the journal, then publish a thaw (D1:
+// SetRaw only after the clear). False: fail-stopped.
 bool Commit(FreezeMap &map, Kind kind, uint64_t block, uint32_t image_length, uint64_t sequence) {
-    if (kind == Kind::kFreeze) map.SetFrozen(block, image_length, sequence);
-    if (!SaveOrForget(map, block, kind == Kind::kThaw ? block : FreezeMap::NO_BLOCK)) return false;
+    if (kind == Kind::kFreeze) {
+        map.SetFrozen(block, image_length, sequence);
+        if (!SaveOrForget(map, block)) return false;
+    } else if (!RemoveFrzForThaw(map, block)) {
+        return false;
+    }
     Reached(Step::kMapSaved);
     if (!ClearOrFailStop(map, block, kind == Kind::kFreeze ? "freeze journal clear" : "thaw journal clear")) return false;
     if (kind == Kind::kThaw) map.SetRaw(block, sequence);
@@ -913,7 +933,7 @@ void OpenYear(int fd, const std::string &data_path, uint16_t row_length, uint64_
                 return;
             }
             bool dir_sync_failed = false;
-            if (!map->Save(FreezeMap::NO_BLOCK, &dir_sync_failed)) {
+            if (!map->Save(&dir_sync_failed)) {
                 if (dir_sync_failed) {
                     FailStop(*map, FreezeMap::NO_BLOCK, "start-up freeze map save", errno);
                     return;

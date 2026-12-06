@@ -339,8 +339,12 @@ TEST_P(FrozenMethodTest, EveryReadAnswersAsOnRawDataAcrossARestartAndAThawRestor
     CrashAndRestartStore();
     ExpectAllProbesEqual();
     // A lost freeze map is rebuilt from the block headers: every method's header must be recognized.
-    ASSERT_TRUE(std::filesystem::remove(DbDir("FROZENDB") / (std::to_string(xstore_frozen_test::YEAR) + ".frz")));
+    // Not asserted: a thaw during WAL replay may have removed it already.
+    std::filesystem::remove(DbDir("FROZENDB") / (std::to_string(xstore_frozen_test::YEAR) + ".frz"));
     CrashAndRestartStore();
+    const auto rebuilt = xstore::frozen::FreezeRegistry::Instance().Find(YearFile("FROZENDB"));
+    ASSERT_NE(rebuilt, nullptr);
+    EXPECT_GT(rebuilt->FrozenCount(), 0u) << "rebuilt from the block headers";
     ExpectAllProbesEqual();
     const XStore_Proto::Freeze_REP thawed = store->FreezeDatabase("FROZENDB", 0, /*thaw=*/true, 0);
     EXPECT_NE(thawed.status().find("[INFO]"), std::string::npos) << thawed.status();

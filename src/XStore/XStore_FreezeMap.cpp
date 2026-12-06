@@ -153,14 +153,15 @@ std::string FreezeMap::MarkerPath(const std::string &data_path) { return (std::f
 
 bool FreezeMap::FrzExists(const std::string &data_path) { return std::filesystem::exists(FrzPath(data_path)); }
 
-bool FreezeMap::Save(uint64_t as_raw, bool *dir_sync_failed) const {
+bool FreezeMap::Save(bool *dir_sync_failed) const {
     bool sync_failed_scratch = false;
     bool &sync_failed = dir_sync_failed != nullptr ? *dir_sync_failed : sync_failed_scratch;
     sync_failed = false;
+    frz_removed_ = false;   // from here the file may exist again
     std::vector<FrzEntry> entries;
     for (uint64_t b = 0; b < block_count_; ++b) {
         const uint32_t length = frozen_length_[b].load(std::memory_order_acquire);
-        if (length != 0 && b != as_raw) entries.push_back({b, sequence_[b], length, 0});
+        if (length != 0) entries.push_back({b, sequence_[b], length, 0});
     }
     if (entries.empty()) return RemoveFrz(&sync_failed);   // nothing frozen: no file (a missing .frz means exactly that)
     // The marker first: a .frz that exists always has its marker, so a lost .frz is detectable (see OpenDatabaseDir). Reported as a directory sync
@@ -239,6 +240,7 @@ bool FreezeMap::RemoveFrz(bool *dir_sync_failed) const {
         if (dir_sync_failed != nullptr) *dir_sync_failed = true;
         return false;
     }
+    frz_removed_ = true;
     return true;
 }
 
@@ -414,6 +416,24 @@ void FreezeRegistry::KeepPrefix(const std::string &path_prefix) noexcept {
     std::unique_lock lock(mutex_);
     for (const auto &[path, map] : maps_) {
         if (path.starts_with(path_prefix)) KeepIfImages(*map);
+    }
+}
+
+void FreezeRegistry::SaveRemovedFrz() {
+    std::vector<std::shared_ptr<FreezeMap>> maps;
+    {
+        std::shared_lock lock(mutex_);
+        maps.reserve(maps_.size());
+        for (const auto &[path, map] : maps_) maps.push_back(map);
+    }
+    for (const auto &map : maps) {   // without the registry lock, as in Drop
+        std::lock_guard<std::mutex> op(map->op_mutex_);
+        if (!map->frz_removed_ || map->FrozenCount() == 0 || map->failed() || map->retired() || map->kept()) continue;
+        bool dir_sync_failed = false;
+        if (map->Save(&dir_sync_failed)) continue;
+        // A directory sync is never retried (the sticky rule of XStore_WalCheckpoint.h): a late thaw must not remove this file and trust another.
+        if (dir_sync_failed) map->MarkFailed();
+        spdlog::warn("[FREEZE] - Could not save the freeze map of {} at shutdown; the next start rebuilds it from the blocks", map->data_path());
     }
 }
 

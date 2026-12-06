@@ -31,20 +31,21 @@ namespace xstore::frozen {
 // ---- operations (Task 3) ----
 
 // The steps of freeze and thaw after which a test can "crash" the process by throwing from the hook. Production never sets one.
+// kMapSaved: the .frz has been saved (freeze) or durably removed (thaw).
 enum class Step { kJournalWritten, kDataWritten, kHolePunched, kDataSynced, kMapSaved,
                   kPoisonStored,       // in a fail-stop: the checkpointer poisoned, the file not yet marked failed
                   kRemovalUnlinked };  // in RemoveDB / RemoveDBFiles: data files unlinked and dropped from the caches, freeze maps not yet dealt with
 void SetStepHookForTests(std::function<void(Step)> hook);
 void Reached(Step step);   // runs the hook
 // I/O calls a test can make fail (the hook returns true: the call is not made and fails with EIO). kJournalSync covers the journal's fdatasync and
-// directory fsync, kJournalWrite the record's payload pwrite (after its header), kDataWrite the image pwrite of a freeze and the raw-row write of a
+// its directory fsync (the latter only until one succeeded for the map), kJournalWrite the record's payload pwrite (after its header), kDataWrite the image pwrite of a freeze and the raw-row write of a
 // thaw, kPunch the freeze's hole punch (after the image is written), kPartialWrite a freeze's image write or a thaw's row write that stops after
 // its first half,
 // kRestoreWrite the write of an undo, kSave the .frz save (not as a directory sync failure), kJournalRead the read of a journal (start-up, and the
 // look at an existing one before a new record is written), kJournalRemove / kFrzRemove the unlink of a removed year's .fjr / .frz
-// (RemoveYearFreezeFiles).
+// (RemoveYearFreezeFiles). kThawRemove is a thaw's removal of the .frz (reached only when it is not already known to be gone).
 enum class FaultPoint { kJournalSync, kJournalWrite, kDataWrite, kPunch, kPartialWrite, kDataSync, kRestoreWrite, kSave, kJournalClear, kJournalRead,
-                        kJournalRemove, kFrzRemove };
+                        kJournalRemove, kFrzRemove, kThawRemove };
 void SetFaultHookForTests(std::function<bool(FaultPoint)> hook);
 
 // The minimum saving a frozen image must reach, in percent of its block, and the same as a ratio: 100 / (100 - percent).

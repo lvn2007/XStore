@@ -1,8 +1,8 @@
 #pragma once
 // Which freeze blocks of a year file are frozen (docs/superpowers/specs/2026-11-22-cold-block-compression-design.md, "Architecture" 1).
 // The truth is in the blocks themselves (the 0xFB image at the start of a frozen block's range); this map is the in-memory index of that truth,
-// persisted as <year>.frz so start-up does not have to read every block. A missing .frz means "nothing frozen"; a corrupt one is rebuilt from the
-// blocks (RebuildFromBlocks).
+// persisted as <year>.frz so start-up does not have to read every block. Under <db dir>/frozen.marker a missing or corrupt .frz is rebuilt from
+// the blocks (RebuildFromBlocks): a thaw removes it. Without the marker a missing .frz means "nothing frozen".
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -110,16 +110,21 @@ public:
     void SetRaw(uint64_t block, uint64_t sequence);
 
     // <year>.frz next to the data file: written to a temporary file and renamed (and the directory synced), so it is whole or absent. With nothing
-    // frozen it is RemoveFrz(); otherwise EnsureMarker() comes first. `as_raw`: a block saved as raw although the map still shows it frozen (a thaw
-    // saves before it clears its journal and publishes the block raw). On failure *dir_sync_failed (when given) tells whether a directory fsync failed:
+    // frozen it is RemoveFrz(); otherwise EnsureMarker() comes first. On failure *dir_sync_failed (when given) tells whether a directory fsync failed:
     // that one must not be retried (the sticky rule of XStore_WalCheckpoint.h), so the caller cannot fall back to RemoveFrz().
-    [[nodiscard]] bool Save(uint64_t as_raw = NO_BLOCK, bool *dir_sync_failed = nullptr) const;
+    [[nodiscard]] bool Save(bool *dir_sync_failed = nullptr) const;
     static constexpr uint64_t NO_BLOCK = ~uint64_t{0};
     // Creates <db dir>/frozen.marker and syncs its directory; once that succeeded it is a no-op for this map, until then every call retries both.
     // Called under op_mutex(), before anything frozen reaches the disk (journal record or .frz).
     [[nodiscard]] bool EnsureMarker() const;
     // Unlinks <year>.frz and syncs its directory (also when it did not exist). Called under op_mutex(). *dir_sync_failed as for Save().
     [[nodiscard]] bool RemoveFrz(bool *dir_sync_failed = nullptr) const;
+    // Under op_mutex(). The .frz is durably gone: set by a RemoveFrz() that succeeded, cleared by every Save().
+    [[nodiscard]] bool frz_removed() const { return frz_removed_; }
+    // Under op_mutex(). Whether this map already synced the journal's directory entry (the .fjr is truncated between operations and unlinked only
+    // with its year).
+    [[nodiscard]] bool journal_synced() const { return journal_synced_; }
+    void set_journal_synced(bool synced) const { journal_synced_ = synced; }
     // false only for a .frz that exists and cannot be trusted (bad magic, size or CRC, other geometry or file size, an entry that is out of order or
     // outside a freezable block): the map is left as it was then. A missing file is true (nothing frozen). Start-up only.
     [[nodiscard]] bool Load();
@@ -155,6 +160,8 @@ private:
     std::atomic<bool> failed_{false};
     std::atomic<bool> kept_{false};   // written under the registry lock
     mutable std::atomic<bool> marker_durable_{false};
+    mutable bool journal_synced_{false};   // under op_mutex_
+    mutable bool frz_removed_{false};      // under op_mutex_
     std::mutex op_mutex_;
 };
 
@@ -186,6 +193,9 @@ public:
     // Retires the maps under the prefix as Drop does (waiting for the operation in progress on each) but leaves them registered: readers keep finding
     // them, and no further operation starts. A removal calls it before it deletes files an operation would write.
     void RetirePrefix(const std::string &path_prefix);
+    // A clean shutdown: writes back the .frz of every map whose thaws removed it, so the next start loads it instead of reading every block. Failed,
+    // retired and kept maps are skipped; a failure is logged (the next start rebuilds the map).
+    void SaveRemovedFrz();
     void Clear();                                      // tests: kept maps too
 
 private:

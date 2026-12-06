@@ -435,17 +435,125 @@ TEST_F(FrozenFileTest, AFreezeCrashedAtAnyStepIsRecoveredToTheSameRows) {
 }
 
 TEST_F(FrozenFileTest, AThawCrashedAtAnyStepIsRecoveredToTheSameRows) {
-    for (const Step crash_after : {Step::kJournalWritten, Step::kDataWritten, Step::kDataSynced, Step::kMapSaved}) {
+    for (const bool frz_gone : {false, true}) {   // true: an earlier thaw already removed the .frz
+        for (const Step crash_after : {Step::kJournalWritten, Step::kDataWritten, Step::kDataSynced, Step::kMapSaved}) {
+            SCOPED_TRACE("frz gone " + std::to_string(frz_gone) + ", step " + std::to_string(static_cast<int>(crash_after)));
+            FreshFile();
+            ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
+            ASSERT_EQ(FreezeBlock(fd, *map, 2), FreezeResult::kFrozen);
+            if (frz_gone) { ASSERT_TRUE(ThawBlock(fd, *map, 2)); }
+            SetStepHookForTests([&](Step step) { if (step == crash_after) throw CrashInjected{}; });
+            EXPECT_THROW((void)ThawBlock(fd, *map, 1), CrashInjected);
+            SetStepHookForTests({});
+            EXPECT_FALSE(map->failed()) << "a crash runs no fail-stop code";
+            Restart();
+            EXPECT_EQ(ReadAllRaw(), snapshot);
+            EXPECT_FALSE(map->IsFrozen(1)) << "a journalled thaw is completed by the recovery";
+            EXPECT_EQ(map->IsFrozen(2), !frz_gone);
+        }
+    }
+}
+
+// A thaw removes the .frz (a cache of the blocks) instead of rewriting it, durably and before it clears its journal.
+TEST_F(FrozenFileTest, AThawRemovesTheFrzBeforeItClearsTheJournalAndARestartRebuildsTheSameMap) {
+    for (const uint64_t block : {1u, 2u, 9u}) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
+    ASSERT_TRUE(FreezeMap::FrzExists(path));
+    bool checked = false;
+    SetStepHookForTests([&](Step step) {
+        if (step != Step::kMapSaved) return;
+        checked = true;
+        EXPECT_FALSE(FreezeMap::FrzExists(path)) << "gone before the journal clear";
+        EXPECT_FALSE(JournalBytes().empty()) << "the journal still holds the record";
+    });
+    ASSERT_TRUE(ThawBlock(fd, *map, 2));
+    SetStepHookForTests({});
+    EXPECT_TRUE(checked);
+    const uint32_t length_1 = map->FrozenLength(1), length_9 = map->FrozenLength(9);
+    const uint64_t sequence_1 = map->Sequence(1), sequence_9 = map->Sequence(9);
+    Restart();
+    EXPECT_EQ(map->FrozenCount(), 2u);
+    EXPECT_EQ(map->FrozenLength(1), length_1);
+    EXPECT_EQ(map->FrozenLength(9), length_9);
+    EXPECT_EQ(map->Sequence(1), sequence_1);
+    EXPECT_EQ(map->Sequence(9), sequence_9);
+    EXPECT_EQ(ReadAllRaw(), snapshot);
+}
+
+// The removal runs only when the file may exist: after a freeze, not after another thaw.
+TEST_F(FrozenFileTest, OnlyTheFirstThawAfterASaveRemovesTheFrz) {
+    int removals = 0, saves = 0;
+    for (const uint64_t block : {1u, 2u, 9u}) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
+    SetFaultHookForTests([&](FaultPoint point) {
+        if (point == FaultPoint::kThawRemove) ++removals;
+        if (point == FaultPoint::kSave) ++saves;
+        return false;
+    });
+    ASSERT_TRUE(ThawBlock(fd, *map, 1));
+    EXPECT_EQ(removals, 1);
+    ASSERT_TRUE(ThawBlock(fd, *map, 2));
+    EXPECT_EQ(removals, 1) << "already known to be gone";
+    EXPECT_EQ(saves, 0) << "a thaw never saves";
+    ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
+    EXPECT_TRUE(FreezeMap::FrzExists(path));
+    ASSERT_TRUE(ThawBlock(fd, *map, 9));
+    EXPECT_EQ(removals, 2) << "the freeze wrote it again";
+    EXPECT_FALSE(FreezeMap::FrzExists(path));
+}
+
+TEST_F(FrozenFileTest, AShutdownWriteBackListsExactlyTheStillFrozenBlocks) {
+    for (const uint64_t block : {1u, 2u, 9u}) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
+    ASSERT_TRUE(ThawBlock(fd, *map, 2));
+    ASSERT_FALSE(FreezeMap::FrzExists(path));
+    FreezeRegistry::Instance().SaveRemovedFrz();
+    ASSERT_TRUE(FreezeMap::FrzExists(path));
+    {
+        FreezeMap saved(path, ROW_LENGTH, rows);
+        ASSERT_TRUE(saved.Load());
+        for (uint64_t block = 0; block < saved.block_count(); ++block) EXPECT_EQ(saved.FrozenLength(block), map->FrozenLength(block)) << "block " << block;
+    }
+    ASSERT_TRUE(ThawBlock(fd, *map, 1));
+    EXPECT_FALSE(FreezeMap::FrzExists(path)) << "a thaw after the write-back removes it again";
+}
+
+TEST_F(FrozenFileTest, AShutdownWriteBackSkipsFullyThawedFailedAndRetiredMaps) {
+    ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
+    ASSERT_TRUE(ThawBlock(fd, *map, 1));
+    FreezeRegistry::Instance().SaveRemovedFrz();
+    EXPECT_FALSE(FreezeMap::FrzExists(path)) << "nothing frozen";
+
+    const auto freeze_two_thaw_one = [&] {
         FreshFile();
         ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
-        SetStepHookForTests([&](Step step) { if (step == crash_after) throw CrashInjected{}; });
-        EXPECT_THROW((void)ThawBlock(fd, *map, 1), CrashInjected) << "step " << static_cast<int>(crash_after);
-        SetStepHookForTests({});
-        EXPECT_FALSE(map->failed()) << "a crash runs no fail-stop code";
-        Restart();
-        EXPECT_EQ(ReadAllRaw(), snapshot) << "after a crash following step " << static_cast<int>(crash_after);
-        EXPECT_FALSE(map->IsFrozen(1)) << "a journalled thaw is completed by the recovery (step " << static_cast<int>(crash_after) << ")";
-    }
+        ASSERT_EQ(FreezeBlock(fd, *map, 2), FreezeResult::kFrozen);
+        ASSERT_TRUE(ThawBlock(fd, *map, 2));
+    };
+    freeze_two_thaw_one();
+    SetFaultHookForTests([](FaultPoint point) { return point == FaultPoint::kDataSync; });
+    EXPECT_FALSE(ThawBlock(fd, *map, 1));
+    SetFaultHookForTests({});
+    ASSERT_TRUE(map->failed());
+    FreezeRegistry::Instance().SaveRemovedFrz();
+    EXPECT_FALSE(FreezeMap::FrzExists(path)) << "failed";
+
+    freeze_two_thaw_one();
+    FreezeRegistry::Instance().RetirePrefix(path);
+    FreezeRegistry::Instance().SaveRemovedFrz();
+    EXPECT_FALSE(FreezeMap::FrzExists(path)) << "retired";
+}
+
+// A .frz that survived and lists a thawed block would read its raw rows as a damaged image: a removal that fails is fail-stop.
+TEST_F(FrozenFileTest, AThawWhoseFrzRemovalFailsFailsTheFileAndARestartCompletesIt) {
+    ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
+    ASSERT_EQ(FreezeBlock(fd, *map, 2), FreezeResult::kFrozen);
+    SetFaultHookForTests([](FaultPoint point) { return point == FaultPoint::kThawRemove; });
+    EXPECT_FALSE(ThawBlock(fd, *map, 1));
+    SetFaultHookForTests({});
+    EXPECT_TRUE(map->IsFrozen(1));
+    ExpectFailStopped();
+    Restart();
+    EXPECT_FALSE(map->IsFrozen(1));
+    EXPECT_TRUE(map->IsFrozen(2));
+    EXPECT_EQ(ReadAllRaw(), snapshot);
 }
 
 // A real crash can tear the data write itself (the in-process crash above cannot: its pwrite is whole). Only the journal redo brings such a block back.
@@ -587,6 +695,32 @@ TEST_F(FrozenFileTest, AFailedSyncAfterTheJournalIsNeverRetriedButFailsTheFile) 
     }
 }
 
+// The .fjr is truncated between operations, never unlinked: its directory entry is synced by the first record a map writes, not by every one.
+TEST_F(FrozenFileTest, TheJournalDirectoryIsSyncedOncePerMapAndAgainForANewFile) {
+    int syncs = 0;
+    const auto count_syncs = [&syncs](FaultPoint point) {
+        if (point == FaultPoint::kJournalSync) ++syncs;
+        return false;
+    };
+    SetFaultHookForTests(count_syncs);
+    ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
+    EXPECT_EQ(syncs, 2) << "the record and the new directory entry";
+    syncs = 0;
+    ASSERT_EQ(FreezeBlock(fd, *map, 2), FreezeResult::kFrozen);
+    ASSERT_TRUE(ThawBlock(fd, *map, 1));
+    EXPECT_EQ(syncs, 2) << "one per record";
+    ASSERT_TRUE(fs::remove(JournalFile()));
+    syncs = 0;
+    ASSERT_TRUE(ThawBlock(fd, *map, 2));
+    EXPECT_EQ(syncs, 2) << "a new file: its entry is synced again";
+    SetFaultHookForTests({});
+    Restart();
+    SetFaultHookForTests(count_syncs);
+    syncs = 0;
+    ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
+    EXPECT_EQ(syncs, 2) << "a fresh map does not know the entry is durable";
+}
+
 TEST_F(FrozenFileTest, AThawThatFailsAfterItsJournalRestoresTheImageOrFailsTheFile) {
     // Data write fails, the image is written back: the block stays frozen and readable, nothing is failed.
     ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
@@ -628,16 +762,6 @@ TEST_F(FrozenFileTest, AFrzSaveFailureIsNotFatalTheBlocksAreTheTruth) {
     EXPECT_EQ(fs::file_size(JournalFile()), 0u);
     Restart();
     EXPECT_TRUE(map->IsFrozen(1));
-    EXPECT_TRUE(map->IsFrozen(4));
-    EXPECT_EQ(ReadAllRaw(), snapshot);
-
-    // The same for a thaw: the .frz that still lists the block is removed.
-    SetFaultHookForTests([](FaultPoint point) { return point == FaultPoint::kSave; });
-    EXPECT_TRUE(ThawBlock(fd, *map, 1));
-    SetFaultHookForTests({});
-    EXPECT_FALSE(FreezeMap::FrzExists(path));
-    Restart();
-    EXPECT_FALSE(map->IsFrozen(1));
     EXPECT_TRUE(map->IsFrozen(4));
     EXPECT_EQ(ReadAllRaw(), snapshot);
 }
@@ -958,7 +1082,7 @@ TEST_F(FrozenFileTest, ACrashDuringRecoveryOfACrashedOperationIsRecoveredAtTheNe
 
 TEST_F(FrozenFileTest, ARedoThatFailsKeepsTheJournalAndNeverShowsHalfThawedBytesAsRows) {
     ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
-    // Crashed after its save: the .frz no longer lists the block, so the start-up rebuild sees raw rows and registers it raw. Only the recovery
+    // Crashed after its removal of the .frz, so the start-up rebuild sees raw rows and registers it raw. Only the recovery
     // itself can mark it frozen when its redo fails part-way.
     SetStepHookForTests([&](Step step) { if (step == Step::kMapSaved) throw CrashInjected{}; });
     EXPECT_THROW((void)ThawBlock(fd, *map, 1), CrashInjected);
@@ -1888,6 +2012,7 @@ TEST_F(FrozenFileTest, OutOfMemoryInTheJournalWriteFailStopsOnlyWhenAWholeRecord
         SCOPED_TRACE("journal sync call " + std::to_string(sync_call));
         FreshFile();
         ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
+        Restart();   // a fresh map: its first record syncs the directory too
         int calls = 0;
         SetFaultHookForTests([&](FaultPoint point) -> bool {
             if (point == FaultPoint::kJournalSync && ++calls == sync_call) throw std::bad_alloc();
@@ -1896,6 +2021,7 @@ TEST_F(FrozenFileTest, OutOfMemoryInTheJournalWriteFailStopsOnlyWhenAWholeRecord
         thawed = true;
         EXPECT_NO_THROW(thawed = ThawBlock(fd, *map, 1));
         EXPECT_FALSE(thawed);
+        EXPECT_EQ(calls, sync_call);
         SetFaultHookForTests({});
         ExpectFailStopped();
         Restart();
