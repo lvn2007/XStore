@@ -42,8 +42,8 @@ class ZmqServer {
         // Work routine run by each worker thread: counts the worker out of
         // latch_ on every exit path and swallows ETERM (server stopping).
         void WorkerRoutine(std::string server_addr, int worker_index);
-        // The worker's request loop (DEALER with routing id "w<worker_index>"
-        // behind RunReadyBroker); throws zmq::error_t(ETERM) on shutdown.
+        // The worker's request loop (DEALER with routing id "w<worker_index>", or SPARE_ID_PREFIX + index for an index of
+        // num_threads or more, behind RunReadyBroker); throws zmq::error_t(ETERM) on shutdown.
         void WorkerLoop(const std::string &server_addr, int worker_index);
         // Sockets + broker; throws zmq::error_t(ETERM) once RequestStop() ran.
         void Serve(const std::string &listen_addr, const std::string &listen_port,
@@ -87,6 +87,9 @@ class ZmqServer {
         // the worker count minus ZMQ_HEAVY_REQUEST_RESERVED_WORKERS_PERCENT of it (rounded down), at least 1. The reserved
         // workers only ever take lighter requests, so a burst of huge inserts waiting for memory cannot starve a query.
         static size_t HeavyRequestCap(int workers);
+        // How many spare request threads a server of `workers` workers starts (XStoreTunables::ZMQ_SPARE_WORKERS_PERCENT). `env` is
+        // XSTORE_RESERVED_THREADS: a number of threads (0 = none) that replaces it; anything else is ignored.
+        [[nodiscard]] static int SpareThreadCount(int workers, const char *env);
 
         // Physical (not logical/SMT) CPU core count on this host, from /proc/cpuinfo; half the logical count (at least 1)
         // when that is unavailable. Used to charge the BatchQuery pread pool, see PreadPoolReserved.

@@ -3,6 +3,7 @@
 #include "include/Networking/ZMQ_StreamFlow.h"
 #include "include/Networking/XStore_WireFrame.h"
 #include "include/Networking/ZMQ_WireConfig.h"
+#include "include/XStore/XStore_Backpressure.h"
 #include "include/XStore/XStore_ScanLock.h"
 #include "include/XStore/XStore_ChunkPool.h"
 #include <google/protobuf/arena.h>
@@ -92,6 +93,15 @@ int ZmqServer::PhysicalCoreCount() {
 int ZmqServer::DefaultThreadCount() {
     const unsigned logical = std::thread::hardware_concurrency();
     return logical > 0 ? static_cast<int>(logical) : 1;
+}
+
+int ZmqServer::SpareThreadCount(int workers, const char *env) {
+    if (env != nullptr) {
+        char *end = nullptr;
+        const long value = std::strtol(env, &end, 10);
+        if (end != env && *end == '\0' && value >= 0 && value <= 1024) return static_cast<int>(value);
+    }
+    return std::max(1, workers * static_cast<int>(XStoreTunables::ZMQ_SPARE_WORKERS_PERCENT) / 100);
 }
 
 size_t ZmqServer::HeavyRequestCap(int workers) {
@@ -555,15 +565,17 @@ void ZmqServer::Serve(const std::string &listen_addr, const std::string &listen_
     xstore::streamflow::SetDefaultMaxWaiting(num_threads);
 
     //  Launch pool of WORKER threads
+    const int spare_threads = SpareThreadCount(num_threads, std::getenv("XSTORE_RESERVED_THREADS"));
     {
         std::lock_guard<std::mutex> lock(latch_->mutex);
-        latch_->running += num_threads;
+        latch_->running += num_threads + spare_threads;
     }
-    for (int i = 0; i < num_threads; i++) {
+    for (int i = 0; i < num_threads + spare_threads; i++) {
         std::thread worker(&ZmqServer::WorkerRoutine, this, server_addr.substr(6), i);
         worker.detach();
     }
     spdlog::info("[NETWORKING] - Launched: {0:d} worker thread", num_threads);
+    if (spare_threads > 0) spdlog::info("[NETWORKING] - Launched: {} spare thread(s) for when inserts are backed up", spare_threads);
 
     // Dispatches each request only to an idle worker (zmq::proxy's DEALER
     // round-robin queued requests behind a busy worker). Spins like the
@@ -571,7 +583,9 @@ void ZmqServer::Serve(const std::string &listen_addr, const std::string &listen_
     RunReadyBroker(client_socket, worker_socket, static_cast<size_t>(num_threads),
                    std::chrono::microseconds(XStoreTunables::ZMQ_ADAPTIVE_POLL_WINDOW_US),
                    HeavyRequestLimit{XStoreTunables::ZMQ_HEAVY_REQUEST_BYTES, HeavyRequestCap(num_threads)},
-                   ParkSettings{parked_.get(), xstore::streamflow::Get().stall}, gone_.get());
+                   ParkSettings{parked_.get(), xstore::streamflow::Get().stall}, gone_.get(),
+                   SpareLane{spare_threads > 0 ? &xstore::backpressure::stuck_inserts : nullptr, num_threads / 2 + 1,
+                             XStoreTunables::ZMQ_SPARE_HELD_BYTES});
 }
 
 void ZmqServer::WorkerRoutine(std::string server_addr, int worker_index) {
@@ -605,7 +619,7 @@ void ZmqServer::WorkerLoop(const std::string &server_addr, int worker_index) {
     socket.set(zmq::sockopt::linger, 0);
     // The broker's handle for this worker; a leading 0 byte is reserved for
     // ROUTER-generated ids.
-    socket.set(zmq::sockopt::routing_id, "w" + std::to_string(worker_index));
+    socket.set(zmq::sockopt::routing_id, (worker_index < num_threads ? 'w' : SPARE_ID_PREFIX) + std::to_string(worker_index));
     socket.connect("inproc://workers");
     socket.send(zmq::message_t(), zmq::send_flags::none);  // READY
 

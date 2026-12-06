@@ -1,5 +1,6 @@
 // src/XStore/XStore_Wal.cpp
 #include "include/XStore/XStore.h"
+#include "include/XStore/XStore_Backpressure.h"
 #include "include/XStore/XStore_Crc32c.h"
 #include "include/XStore/XStore_WalRing.h"
 #include "include/XStore/XStore_PendingMap.h"
@@ -600,9 +601,8 @@ bool XStore::EnqueueWalRecord(WalRecord record, bool *overloaded) {
     // keep up would let the queue (and the un-fsync'd, would-be-lost-on-
     // crash backlog) grow without bound while still telling ASYNC callers
     // "success".
-    while (shard.queue.size_approx() >= XStoreTunables::WAL_QUEUE_HIGH_WATERMARK) {
-        std::this_thread::sleep_for(std::chrono::microseconds(XStoreTunables::WAL_BACKPRESSURE_POLL_US));
-    }
+    // A thread that waits here long is counted (XStore_Backpressure.h): its request thread is lost to everything else meanwhile.
+    xstore::backpressure::WaitWhile([&] { return shard.queue.size_approx() >= XStoreTunables::WAL_QUEUE_HIGH_WATERMARK; });
 
     // Not embedded in WalRecord by value: the record gets std::move'd into
     // the queue below, so this caller's own stack frame is a different

@@ -155,6 +155,11 @@ inline constexpr unsigned    ZMQ_ADAPTIVE_POLL_WINDOW_US = 50000;
 inline constexpr size_t      ZMQ_HEAVY_REQUEST_BYTES = 8u * 1024u * 1024u;
 inline constexpr unsigned    ZMQ_HEAVY_REQUEST_RESERVED_WORKERS_PERCENT = 25;
 
+// Spare request threads (SpareLane, ZMQ_Broker.h): this share of the worker count, at least 1, is started on top of it. They serve non-inserts
+// only while more than half of the other workers' count is stuck waiting for WAL queue room. XSTORE_RESERVED_THREADS overrides; 0 = none.
+inline constexpr unsigned    ZMQ_SPARE_WORKERS_PERCENT = 25;
+inline constexpr size_t      ZMQ_SPARE_HELD_BYTES = 64u * 1024u * 1024u;   // inserts the broker may hold while reading past them
+
 // Query-time memory leases (AcquireOperationLease, XStore_MemoryPool.h): a streamed RangeQuery/BatchQuery reply is held in
 // server memory until its last chunk is sent, and an exact aggregate (Percentile/DistinctCount/TopK) holds every value in its
 // range; one estimated at this many bytes or more reserves that estimate from the memory pool while it runs, a smaller one
@@ -305,6 +310,8 @@ inline constexpr size_t      WAL_REPLAY_READ_CHUNK_BYTES  = 1u * 1024 * 1024;
 // rather than rejecting the write.
 inline constexpr size_t      WAL_QUEUE_HIGH_WATERMARK    = WAL_BATCH_MAX_RECORDS * 4;
 inline constexpr unsigned    WAL_BACKPRESSURE_POLL_US    = 200;
+// A request thread still waiting for queue room after this many polls (about 20 ms) counts as stuck (XStore_Backpressure.h).
+inline constexpr unsigned    WAL_STUCK_POLLS             = 80;
 
 // Zone-map secondary index (see docs/XStore_Technical_Reference.md section
 // 4.14). Target BYTE size per block, not a fixed row count --

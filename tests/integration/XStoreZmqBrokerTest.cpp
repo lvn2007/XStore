@@ -5,10 +5,14 @@
 #include "include/Networking/ZMQ_Broker.h"
 #include "include/Networking/ZMQ_GoneClients.h"
 #include "include/Networking/ZMQ_ParkedReplies.h"
+#include "include/Networking/ZMQ_Server.h"
 #include "include/Networking/ZMQ_StreamFlow.h"
+#include "include/XStore/XStore_Backpressure.h"
+#include "XStore.pb.h"
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <ctime>
@@ -66,6 +70,7 @@ struct FakeWorker {
     // One message of a reply: [client_id][delimiter][frames...]. An empty delimiter is a reply's last message, a non-empty one means more
     // messages of the same reply follow (a streamed reply).
     void ReplyWithDelimiter(const std::vector<std::string> &request, const std::string &delimiter, const std::vector<std::string> &frames) {
+        if (request.empty()) return;   // a failed expectation: nothing to answer
         socket.send(zmq::buffer(request[0]), zmq::send_flags::sndmore);
         socket.send(zmq::buffer(delimiter), zmq::send_flags::sndmore);
         for (size_t i = 0; i < frames.size(); ++i) {
@@ -87,6 +92,7 @@ class XStoreZmqBrokerTest : public ::testing::TestWithParam<std::chrono::microse
     virtual HeavyRequestLimit Heavy() const { return {}; }
     virtual ParkSettings Park() { return {}; }
     virtual xstore::streamflow::GoneClients *Gone() { return nullptr; }
+    virtual SpareLane Spare() { return {}; }
 
     void SetUp() override {
         frontend.set(zmq::sockopt::linger, 0);
@@ -96,7 +102,7 @@ class XStoreZmqBrokerTest : public ::testing::TestWithParam<std::chrono::microse
         backend.bind("inproc://broker-test-backend");
         broker_exit = std::async(std::launch::async, [this] {
             try {
-                RunReadyBroker(frontend, backend, 4, GetParam(), Heavy(), Park(), Gone());
+                RunReadyBroker(frontend, backend, 4, GetParam(), Heavy(), Park(), Gone(), Spare());
             } catch (const zmq::error_t &e) {
                 return e.num();
             }
@@ -721,6 +727,190 @@ TEST_P(XStoreZmqBrokerParkExpiryTest, AReleasedReplyThatNeverDrainsIsResumedAsEx
     EXPECT_TRUE(expired);
 }
 
+// Spare request threads (SpareLane). "stuck" is what the WAL's backpressure wait raises in the server.
+class XStoreZmqBrokerSpareTest : public XStoreZmqBrokerTest {
+  protected:
+    std::atomic<int> stuck{0};
+    HeavyRequestLimit Heavy() const override { return {1000, 4}; }
+    SpareLane Spare() override { return {&stuck, 2, 4096}; }
+
+    static std::string Insert(const std::string &tag) { return std::string(1, '\x2A') + tag; }
+    // Sends `body` from a new client.
+    zmq::socket_t &Send(const std::string &body) {
+        zmq::socket_t &client = AddClient();
+        client.send(zmq::buffer(body), zmq::send_flags::none);
+        return client;
+    }
+    // The next request of `worker` has `body`; the request, for the reply.
+    static std::vector<std::string> Expect(FakeWorker &worker, const std::string &body) {
+        const auto request = worker.Take();
+        EXPECT_EQ(request.size(), 3u) << "no request where " << body << " was expected";
+        if (request.size() == 3u) EXPECT_EQ(request[2], body);
+        return request;
+    }
+    static void ExpectNothing(FakeWorker &worker) { EXPECT_TRUE(worker.Take(NEGATIVE_CHECK_MS).empty()); }
+};
+
+TEST_P(XStoreZmqBrokerSpareTest, WhileTheSignalIsDownRequestsWaitForARegularWorker) {
+    FakeWorker &regular = AddWorker("wA");
+    FakeWorker &spare = AddWorker("sA");
+    zmq::socket_t &first = Send(Insert("i1"));
+    const auto i1 = Expect(regular, Insert("i1"));
+    stuck = 1;   // below the threshold of 2
+    zmq::socket_t &query = Send("query");
+    ExpectNothing(spare);
+    regular.Reply(i1, {"ok"});
+    EXPECT_EQ(RecvFrames(first), std::vector<std::string>{"ok"});
+    regular.Reply(Expect(regular, "query"), {"answer"});
+    EXPECT_EQ(RecvFrames(query), std::vector<std::string>{"answer"});
+}
+
+TEST_P(XStoreZmqBrokerSpareTest, ASpareGetsNothingWhileARegularWorkerIsIdle) {
+    FakeWorker &spare = AddWorker("sA");
+    FakeWorker &regular = AddWorker("wA");
+    for (int round = 0; round < 4; ++round) {
+        zmq::socket_t &client = Send("query");
+        regular.Reply(Expect(regular, "query"), {"answer"});
+        EXPECT_EQ(RecvFrames(client), std::vector<std::string>{"answer"});
+        // Raised only now: a worker's READY takes time to arrive, and until the broker has it no regular worker is idle.
+        stuck = 2;
+    }
+    ExpectNothing(spare);
+}
+
+TEST_P(XStoreZmqBrokerSpareTest, AQueryPassesStuckInsertsToASpareAndInsertsNeverGoThere) {
+    FakeWorker &regular = AddWorker("wA");
+    FakeWorker &spare = AddWorker("sA");
+    Send(Insert("i1"));
+    const auto i1 = Expect(regular, Insert("i1"));
+    stuck = 2;
+    zmq::socket_t &second = Send(Insert("i2"));
+    ExpectNothing(spare);
+    for (int round = 0; round < 3; ++round) {   // the spare goes back to the spare stack
+        zmq::socket_t &query = Send("query");
+        spare.Reply(Expect(spare, "query"), {"answer"});
+        EXPECT_EQ(RecvFrames(query), std::vector<std::string>{"answer"});
+    }
+    regular.Reply(i1, {"ok1"});
+    regular.Reply(Expect(regular, Insert("i2")), {"ok2"});
+    EXPECT_EQ(RecvFrames(second), std::vector<std::string>{"ok2"});
+}
+
+TEST_P(XStoreZmqBrokerSpareTest, HeldInsertsKeepTheirOrderAndGoBeforeNewerOnes) {
+    FakeWorker &regular = AddWorker("wA");
+    FakeWorker &spare = AddWorker("sA");
+    Send(Insert("i1"));
+    auto current = Expect(regular, Insert("i1"));
+    stuck = 2;
+    Send(Insert("i2"));
+    ExpectNothing(spare);   // i2 is read and held by now
+    Send(Insert("i3"));
+    ExpectNothing(spare);
+    stuck = 0;
+    Send(Insert("i4"));
+    for (const char *next : {"i2", "i3", "i4"}) {
+        regular.Reply(current, {"ok"});
+        current = Expect(regular, Insert(next));
+    }
+}
+
+TEST_P(XStoreZmqBrokerSpareTest, AtTheByteBoundTheFrontendIsLeftUnread) {
+    FakeWorker &regular = AddWorker("wA");
+    FakeWorker &spare = AddWorker("sA");
+    Send(Insert("i1"));
+    const auto i1 = Expect(regular, Insert("i1"));
+    stuck = 2;
+    const std::string big = Insert(std::string(990, 'b'));
+    for (int i = 0; i < 5; ++i) Send(big);   // 4,096 bytes are held after the fifth
+    ExpectNothing(spare);
+    Send("query");
+    ExpectNothing(spare);
+    regular.Reply(i1, {"ok"});
+    auto current = Expect(regular, big);   // below the bound again: the query is read and goes to the spare
+    Expect(spare, "query");
+}
+
+TEST_P(XStoreZmqBrokerSpareTest, AHeavyRequestIsHeldNotSentToASpare) {
+    FakeWorker &regular = AddWorker("wA");
+    FakeWorker &spare = AddWorker("sA");
+    Send(Insert("i1"));
+    const auto i1 = Expect(regular, Insert("i1"));
+    stuck = 2;
+    const std::string heavy(2000, 'q');
+    Send(heavy);
+    ExpectNothing(spare);
+    regular.Reply(i1, {"ok"});
+    Expect(regular, heavy);
+}
+
+TEST_P(XStoreZmqBrokerSpareTest, ARequestAlreadyWaitingIsServedWhenTheSignalRises) {
+    FakeWorker &regular = AddWorker("wA");
+    FakeWorker &spare = AddWorker("sA");
+    Send(Insert("i1"));
+    Expect(regular, Insert("i1"));
+    Send("query");
+    ExpectNothing(spare);   // the broker is blocked: no worker idle, signal down
+    stuck = 2;
+    Expect(spare, "query");
+}
+
+// The broker's insert test reads the first byte of the serialized Request: this fails if the fields are renumbered.
+TEST(XStoreZmqBrokerInsertByteTest, MatchesTheSerializedRequests) {
+    const auto first_byte = [](const XStore_Proto::Request &request) {
+        std::string bytes;
+        EXPECT_TRUE(request.SerializeToString(&bytes));
+        return bytes.empty() ? uint8_t{1} : static_cast<uint8_t>(bytes[0]);
+    };
+    XStore_Proto::Request unary, batch, range, query, range_delete, ping;
+    unary.mutable_unaryinsert();
+    batch.mutable_batchinsert();
+    range.mutable_rangeinsert();
+    batch.set_timeoutms(5);
+    query.mutable_unaryquery();
+    range_delete.mutable_rangedelete();
+    ping.mutable_ping();
+    EXPECT_TRUE(IsInsertRequestByte(first_byte(unary)));
+    EXPECT_TRUE(IsInsertRequestByte(first_byte(batch)));
+    EXPECT_TRUE(IsInsertRequestByte(first_byte(range)));
+    EXPECT_TRUE(IsInsertRequestByte(0x00));
+    EXPECT_FALSE(IsInsertRequestByte(first_byte(query)));
+    EXPECT_FALSE(IsInsertRequestByte(first_byte(range_delete)));
+    EXPECT_FALSE(IsInsertRequestByte(first_byte(ping)));
+}
+
+TEST(XStoreSpareThreadCountTest, AQuarterAtLeastOneUnlessTheEnvironmentSays) {
+    EXPECT_EQ(ZmqServer::SpareThreadCount(32, nullptr), 8);
+    EXPECT_EQ(ZmqServer::SpareThreadCount(16, nullptr), 4);
+    EXPECT_EQ(ZmqServer::SpareThreadCount(1, nullptr), 1);
+    EXPECT_EQ(ZmqServer::SpareThreadCount(16, "0"), 0);
+    EXPECT_EQ(ZmqServer::SpareThreadCount(16, "2"), 2);
+    for (const char *bad : {"", "-1", "2x", "many", "100000"}) EXPECT_EQ(ZmqServer::SpareThreadCount(16, bad), 4) << '"' << bad << '"';
+}
+
+TEST(XStoreBackpressureTest, NoWaitCountsNothing) {
+    xstore::backpressure::WaitWhile([] { return false; });
+    EXPECT_EQ(xstore::backpressure::stuck_inserts.load(), 0);
+}
+
+TEST(XStoreBackpressureTest, AWaiterCountsOnlyAfterTheThresholdAndOnlyUntilItReturns) {
+    constexpr unsigned CHECKS = XStoreTunables::WAL_STUCK_POLLS + 10;
+    unsigned checks = 0;
+    std::vector<int> seen;
+    xstore::backpressure::WaitWhile([&] {
+        seen.push_back(xstore::backpressure::stuck_inserts.load());
+        return ++checks <= CHECKS;
+    });
+    ASSERT_EQ(seen.size(), CHECKS + 1);
+    // Check number k (from 0) comes after k polls.
+    for (unsigned k = 0; k < seen.size(); ++k) EXPECT_EQ(seen[k], k >= XStoreTunables::WAL_STUCK_POLLS ? 1 : 0) << "after " << k << " polls";
+    EXPECT_EQ(xstore::backpressure::stuck_inserts.load(), 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(SpinWindow, XStoreZmqBrokerSpareTest,
+                         ::testing::Values(std::chrono::microseconds(0), SPIN_WINDOW),
+                         [](const ::testing::TestParamInfo<std::chrono::microseconds> &info) {
+                             return info.param.count() == 0 ? std::string("NoSpin") : std::string("Spin50ms");
+                         });
 INSTANTIATE_TEST_SUITE_P(SpinWindow, XStoreZmqBrokerParkTest,
                          ::testing::Values(std::chrono::microseconds(0), SPIN_WINDOW));
 INSTANTIATE_TEST_SUITE_P(SpinWindow, XStoreZmqBrokerParkExpiryTest,

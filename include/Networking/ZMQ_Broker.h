@@ -1,8 +1,10 @@
 #ifndef XSTORE_ZMQ_BROKER_H
 #define XSTORE_ZMQ_BROKER_H
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <zmq.hpp>
 
 #include "include/Networking/ZMQ_GoneClients.h"
@@ -18,8 +20,6 @@
 // fewer than `max_in_flight` heavy requests are being served (at least 1); the others wait in the broker, in arrival order,
 // and lighter requests are dispatched past them. A heavy request can block its worker for a long time (it may wait for the
 // memory pool), and without this a burst of them leaves no worker for a small query or delete.
-// Never returns normally: throws zmq::error_t (ETERM after
-// zmq_ctx_shutdown, like zmq::proxy).
 struct HeavyRequestLimit {
     size_t min_bytes = 0;
     size_t max_in_flight = 0;
@@ -37,8 +37,25 @@ struct ParkSettings {
 // fails with EHOSTUNREACH. The broker then skips the rest of that message (its frames are consumed, never sent: they would start a new message), still
 // does everything else it does for the message (a release is told to the registry, a last message frees the worker), and with `gone` cancels the replies
 // registered under that client id. Without ZMQ_ROUTER_MANDATORY the router drops such messages silently, as before.
+// Spare request threads (docs/superpowers/specs/2026-12-05-read-reserve-threads-design.md): workers whose routing id starts with SPARE_ID_PREFIX
+// are kept apart and are idle as long as `*stuck` is below `threshold`; dispatch is then exactly as without them. While no other worker is idle,
+// a spare is, and `*stuck >= threshold`, the broker reads the frontend anyway: a request that is neither an insert (IsInsertRequestByte on its
+// last frame) nor heavy goes to a spare; the others are held, in arrival order, and are dispatched to the other workers before anything newer.
+// At `max_held_bytes` held the frontend is left unread again. nullptr `stuck`: no spare threads, prefix ignored.
+struct SpareLane {
+    const std::atomic<int> *stuck = nullptr;
+    int threshold = 1;
+    size_t max_held_bytes = 0;
+};
+inline constexpr char SPARE_ID_PREFIX = 's';
+// The first byte of a Request that is an insert (field unaryInsert, batchInsert, rangeInsert) or of a compressed request frame
+// (XStore_WireFrame.h), which only big requests are.
+[[nodiscard]] constexpr bool IsInsertRequestByte(uint8_t first) {
+    return first == 0x2A || first == 0x42 || first == 0x5A || first == 0x00;
+}
+// Never returns normally: throws zmq::error_t (ETERM after zmq_ctx_shutdown, like zmq::proxy).
 [[noreturn]] void RunReadyBroker(zmq::socket_t &frontend, zmq::socket_t &backend, size_t max_workers,
                                  std::chrono::microseconds spin_window, HeavyRequestLimit heavy = {}, ParkSettings park = {},
-                                 xstore::streamflow::GoneClients *gone = nullptr);
+                                 xstore::streamflow::GoneClients *gone = nullptr, SpareLane spare = {});
 
 #endif  // XSTORE_ZMQ_BROKER_H
