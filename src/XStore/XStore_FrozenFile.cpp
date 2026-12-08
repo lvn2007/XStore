@@ -549,7 +549,7 @@ bool ChooseImage(const std::string &raw, uint32_t row_count, uint64_t sequence, 
 }
 
 void SaveAfterRun(FreezeMap &map) {
-    std::lock_guard<std::mutex> op(map.op_mutex());
+    std::lock_guard op(map.op_mutex());
     if (Fail(FaultPoint::kSave)) return;
     // Writers are live here, so a failed directory sync is the full fail-stop: the WAL checkpointer is poisoned before they are refused.
     if (Fail(FaultPoint::kSaveDirSync) || !map.SaveIfRemoved()) FailStop(map, FreezeMap::NO_BLOCK, "freeze map save", EIO);
@@ -560,7 +560,7 @@ FreezeResult FreezeBlock(int fd, FreezeMap &map, uint64_t block, const Options &
     if (block >= map.block_count() || !g.Freezable(block, map.total_rows())) return FreezeResult::kNotFreezable;
     if (!Writable(fd)) return FreezeResult::kError;
     FileRangeLockGuard guard(map.data_path(), g.ByteOffset(block), g.ByteLength(block), FileRangeLock::LockType::WRITE);
-    std::lock_guard<std::mutex> op(map.op_mutex());
+    std::lock_guard op(map.op_mutex());
     if (map.retired()) return FreezeResult::kRetired;
     if (map.failed()) return FreezeResult::kError;
     if (map.IsFrozen(block)) return FreezeResult::kAlreadyFrozen;
@@ -620,7 +620,7 @@ bool ThawBlock(int fd, FreezeMap &map, uint64_t block) {
     const Geometry &g = map.geometry();
     if (block >= map.block_count() || !Writable(fd)) return false;
     FileRangeLockGuard guard(map.data_path(), g.ByteOffset(block), g.ByteLength(block), FileRangeLock::LockType::WRITE);
-    std::lock_guard<std::mutex> op(map.op_mutex());
+    std::lock_guard op(map.op_mutex());
     if (map.retired() || map.failed()) return false;
     if (!map.IsFrozen(block)) return true;
 
@@ -721,7 +721,7 @@ RecoveryResult RedoJournal(int fd, FreezeMap &map) {
 RecoveryResult RecoverFile(int fd, FreezeMap &map) {
     (void)walring::Checkpointer::Instance();   // as in JournalWrite
     RecoveryResult result;
-    std::lock_guard<std::mutex> op(map.op_mutex());
+    std::lock_guard op(map.op_mutex());
     if (map.retired()) {
         result.retired = true;
         return result;
@@ -902,7 +902,7 @@ namespace {
 void FailYear(const std::string &data_path, uint16_t row_length, uint64_t rows, const char *what, int err) {
     // Without a row count there are no blocks to tell images apart: the map then has no row length either, and every read of the file is refused.
     const std::shared_ptr<FreezeMap> map = FreezeRegistry::Instance().GetOrCreate(data_path, rows != 0 ? row_length : 0, rows);
-    std::lock_guard<std::mutex> op(map->op_mutex());
+    std::lock_guard op(map->op_mutex());
     FailStop(*map, FreezeMap::NO_BLOCK, what, err);
 }
 
@@ -917,7 +917,7 @@ bool HasJournal(const std::string &data_path) {
 void OpenYear(int fd, const std::string &data_path, uint16_t row_length, uint64_t rows, bool marker) {
     const std::shared_ptr<FreezeMap> map = FreezeRegistry::Instance().GetOrCreate(data_path, row_length, rows);
     {
-        std::lock_guard<std::mutex> op(map->op_mutex());
+        std::lock_guard op(map->op_mutex());
         const bool had_frz = FreezeMap::FrzExists(data_path);
         // A damaged .frz, or a missing one in a database that has ever frozen a block, is rebuilt from the blocks (their first byte is the truth).
         if (!map->Load() || (marker && !had_frz)) {

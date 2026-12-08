@@ -353,7 +353,7 @@ std::shared_ptr<FreezeMap> FreezeRegistry::GetOrCreate(const std::string &data_p
 
 void FreezeRegistry::Retire(const std::vector<std::shared_ptr<FreezeMap>> &maps) {
     for (const auto &map : maps) {
-        std::lock_guard<std::mutex> op(map->op_mutex_);   // an in-flight operation on the file finishes first
+        std::lock_guard op(map->op_mutex_);   // an in-flight operation on the file finishes first
         map->retired_.store(true, std::memory_order_release);
     }
 }
@@ -427,7 +427,7 @@ void FreezeRegistry::SaveRemovedFrz() {
         for (const auto &[path, map] : maps_) maps.push_back(map);
     }
     for (const auto &map : maps) {   // without the registry lock, as in Drop
-        std::lock_guard<std::mutex> op(map->op_mutex_);
+        std::lock_guard op(map->op_mutex_);
         // No writers are left at shutdown, so marking the map is enough: a late thaw must not remove this file and trust another.
         if (!map->SaveIfRemoved()) map->MarkFailed();
     }

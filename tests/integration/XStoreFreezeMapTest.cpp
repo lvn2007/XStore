@@ -211,7 +211,7 @@ TEST_F(FreezeMapFiles, AMapThatHoldsFrozenBlocksIsNeverReplaced) {
 TEST_F(FreezeMapFiles, AMapIsNotReplacedWhileAnOperationHoldsIt) {
     auto first = FreezeRegistry::Instance().GetOrCreate(path, 1408, 40000);
     {
-        std::lock_guard<std::mutex> op(first->op_mutex());   // a freeze in progress may be about to SetFrozen on it
+        std::lock_guard op(first->op_mutex());   // a freeze in progress may be about to SetFrozen on it
         std::shared_ptr<FreezeMap> got;
         std::thread([&] { got = FreezeRegistry::Instance().GetOrCreate(path, 1408, 40001); }).join();   // another thread: try_lock by the owner is UB
         EXPECT_EQ(got, first);
@@ -352,7 +352,7 @@ TEST_F(FreezeMapFiles, DropWaitsForAnOperationInFlightBeforeRetiringTheMap) {
     std::atomic<bool> dropped{false};
     std::thread dropper;
     {
-        std::lock_guard<std::mutex> op(map->op_mutex());   // a freeze in flight
+        std::lock_guard op(map->op_mutex());   // a freeze in flight
         dropper = std::thread([&] {
             FreezeRegistry::Instance().Drop(path);
             dropped.store(true);

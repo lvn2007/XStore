@@ -744,7 +744,7 @@ TEST_F(XStoreZmqNetworkTest, AScanThatThrowsReachesTheClientAsAnError) {
     } clear_registry;
     {
         std::shared_ptr<xstore::frozen::FreezeMap> map = xstore::frozen::FreezeRegistry::Instance().GetOrCreate(path, 64, 1000);
-        const std::lock_guard<std::mutex> op(map->op_mutex());
+        const std::lock_guard op(map->op_mutex());
         ASSERT_TRUE(map->MarkFailed());   // opens the gate: the scans look the map up and refuse its row length
     }
     // Neither the exception's text nor a server path reaches the client.

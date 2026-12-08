@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -21,6 +22,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -545,6 +547,24 @@ TEST_F(FrozenFileTest, AFreezeRemovesTheFrzBeforeItClearsTheJournalAndTheRunWrit
     FreezeMap saved(path, ROW_LENGTH, rows);
     ASSERT_TRUE(saved.Load());
     for (uint64_t block = 0; block < saved.block_count(); ++block) EXPECT_EQ(saved.FrozenLength(block), map->FrozenLength(block)) << "block " << block;
+}
+
+TEST_F(FrozenFileTest, AThawThatWaitsDuringAFreezeRunsBeforeTheNextFreeze) {
+    ASSERT_EQ(FreezeBlock(fd, *map, 4), FreezeResult::kFrozen);
+    std::thread writer;
+    SetStepHookForTests([&](Step step) {   // in the first freeze below, which holds the file's lock here
+        if (step != Step::kJournalWritten || writer.joinable()) return;
+        writer = std::thread([&] { EXPECT_TRUE(ThawBlock(fd, *map, 4)); });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (map->op_mutex().HoldersAndWaitersForTests() < 2 && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        EXPECT_EQ(map->op_mutex().HoldersAndWaitersForTests(), 2u) << "the thaw is waiting for the file";
+    });
+    EXPECT_EQ(xstore::frozen::FreezeBlock(fd, *map, 0, Options{}), FreezeResult::kFrozen);
+    EXPECT_EQ(xstore::frozen::FreezeBlock(fd, *map, 1, Options{}), FreezeResult::kFrozen);   // straight back for it, like a Freeze call's loop
+    EXPECT_FALSE(map->IsFrozen(4)) << "the waiting thaw goes first";
+    ASSERT_TRUE(writer.joinable());
+    writer.join();
+    SetStepHookForTests({});
 }
 
 TEST_F(FrozenFileTest, ADirectorySyncFailureInTheWriteBackAfterARunFailStops) {
@@ -1344,7 +1364,7 @@ TEST_F(FrozenFileTest, MaterializeRowsReadsADamagedOrHostileBlockAsAbsent) {
     hostile.compressed_length = 0x7fff0000u;
     ASSERT_EQ(pwrite(fd, &hostile, sizeof hostile, static_cast<off_t>(g.ByteOffset(last))), static_cast<ssize_t>(sizeof hostile));
     {
-        std::lock_guard<std::mutex> op(map->op_mutex());
+        std::lock_guard op(map->op_mutex());
         map->SetFrozen(last, static_cast<uint32_t>(BLOCK_HEADER_BYTES) + hostile.compressed_length, 1);
     }
     std::string expected = snapshot;
@@ -1372,7 +1392,7 @@ TEST_F(FrozenFileTest, AFailedFileReadsAnImageInARawListedBlockAsAbsent) {
     ASSERT_EQ(pread(fd, image.data(), image.size(), static_cast<off_t>(g.ByteOffset(2))), static_cast<ssize_t>(image.size()));
     ASSERT_EQ(pwrite(fd, image.data(), image.size(), static_cast<off_t>(g.ByteOffset(6))), static_cast<ssize_t>(image.size()));   // stray image
     {
-        std::lock_guard<std::mutex> op(map->op_mutex());
+        std::lock_guard op(map->op_mutex());
         ASSERT_TRUE(map->MarkFailed());
     }
     std::string expected = snapshot;
@@ -1725,7 +1745,7 @@ TEST_F(FrozenFileTest, AFailedFileWithAnEmptyPartReadsEachRawBlockOnlyToItsOwnEn
     const std::shared_ptr<FreezeMap> wide_map = FreezeRegistry::Instance().GetOrCreate(wide_path, WIDE, wide_rows);
     ASSERT_EQ(FreezeBlock(wfd, *wide_map, 8), FreezeResult::kFrozen);
     {
-        std::lock_guard<std::mutex> op(wide_map->op_mutex());
+        std::lock_guard op(wide_map->op_mutex());
         ASSERT_TRUE(wide_map->MarkFailed());
     }
     void *mapped = mmap(nullptr, wide.size(), PROT_READ, MAP_SHARED, wfd, 0);

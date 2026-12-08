@@ -67,6 +67,29 @@ inline std::atomic<uint64_t> &TotalFrozenBlocks() {
     return ec || row_length == 0 ? 0 : static_cast<uint64_t>(size) / row_length;
 }
 
+// First come, first served. A Freeze call retakes the file's lock block after block; with std::mutex a write waiting to thaw a block lost that race
+// for as long as the call ran (measured 2026-12-08: 23 s, 1,559 freezes ahead of it).
+class TicketMutex {
+public:
+    void lock() {
+        const uint32_t ticket = next_.fetch_add(1, std::memory_order_relaxed);
+        for (uint32_t now; (now = serving_.load(std::memory_order_acquire)) != ticket;) serving_.wait(now, std::memory_order_acquire);
+    }
+    [[nodiscard]] bool try_lock() {   // only when nobody holds it or waits for it
+        uint32_t ticket = serving_.load(std::memory_order_acquire);
+        return next_.compare_exchange_strong(ticket, ticket + 1, std::memory_order_acquire, std::memory_order_relaxed);
+    }
+    void unlock() {
+        serving_.fetch_add(1, std::memory_order_release);
+        serving_.notify_all();
+    }
+    [[nodiscard]] uint32_t HoldersAndWaitersForTests() const { return next_.load() - serving_.load(); }
+
+private:
+    std::atomic<uint32_t> next_{0};
+    std::atomic<uint32_t> serving_{0};
+};
+
 class FreezeMap {
 public:
     // total_rows: the rows the file holds, from FileRowCount. A row_length of 0 makes a map with no blocks (nothing can be frozen).
@@ -105,7 +128,7 @@ public:
     [[nodiscard]] uint64_t FrozenCount() const { return frozen_count_.load(std::memory_order_relaxed); }
 
     // The one operation at a time per file: freeze, thaw and recovery hold it. SetFrozen/SetRaw/Save/Load/RebuildFromBlocks are called under it.
-    [[nodiscard]] std::mutex &op_mutex() { return op_mutex_; }
+    [[nodiscard]] TicketMutex &op_mutex() { return op_mutex_; }
     void SetFrozen(uint64_t block, uint32_t image_length, uint64_t sequence);
     void SetRaw(uint64_t block, uint64_t sequence);
 
@@ -165,7 +188,7 @@ private:
     mutable std::atomic<bool> marker_durable_{false};
     mutable bool journal_synced_{false};   // under op_mutex_
     mutable bool frz_removed_{false};      // under op_mutex_
-    std::mutex op_mutex_;
+    TicketMutex op_mutex_;
 };
 
 // One map per data file that has ever had a block frozen in this process (or whose .frz was loaded at start-up).
