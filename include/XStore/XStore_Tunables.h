@@ -329,7 +329,8 @@ inline constexpr uint64_t FREEZE_MIN_BLOCK_BYTES = 16 * 1024;  // a smaller bloc
 inline constexpr int FREEZE_ZSTD_LEVEL = 1;                    // zstd over rows
 inline constexpr int FREEZE_SHUFFLE_ZSTD_LEVEL = 3;            // byte shuffle, and the rest stream of the column method
 inline constexpr unsigned FREEZE_MIN_SAVING_PERCENT = 20;      // frozen only when the image saves at least this much; XSTORE_FREEZE_MIN_SAVING
-inline constexpr unsigned FREEZE_SAMPLE_EVERY = 16;            // every n-th block a Freeze call encodes tries every method
+inline constexpr unsigned FREEZE_SAMPLE_EVERY = 16;            // every n-th block of a database tries every method
+inline constexpr unsigned FREEZE_COLUMN_SEARCH_EVERY = 64;     // every n-th block of a database searches all column encodings again
 inline constexpr uint64_t FREEZE_SCAN_SLICE_BYTES = 64ull << 20;   // a scan with chunking off still reads a frozen year in slices of this size
 
 // XStore has no declared column schema (CreateDB takes only rowLength, a

@@ -132,7 +132,7 @@ void UnshuffleBytes(const char *planes, size_t rows, size_t length, char *out) {
 }  // namespace detail
 
 bool EncodeBlock(Method method, const char *rows, uint32_t raw_length, uint32_t row_count, uint64_t sequence, const ColumnLayout *columns,
-                 std::string &image) {
+                 std::string &image, ColumnHints *hints) {
     if (raw_length == 0) return false;
     image.assign(BLOCK_HEADER_BYTES, '\0');
     switch (method) {
@@ -149,7 +149,7 @@ bool EncodeBlock(Method method, const char *rows, uint32_t raw_length, uint32_t 
         }
         case Method::kColumns:
             if (columns == nullptr || row_count == 0 || raw_length % row_count != 0 ||
-                !EncodeColumns(rows, row_count, raw_length / row_count, *columns, image)) {
+                !EncodeColumns(rows, row_count, raw_length / row_count, *columns, image, hints)) {
                 return false;
             }
             break;

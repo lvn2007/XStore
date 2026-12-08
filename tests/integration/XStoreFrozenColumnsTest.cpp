@@ -487,4 +487,47 @@ TEST(FrozenColumnsTest, TheMinimumSavingIsTwentyPercentUntilSet) {
     EXPECT_DOUBLE_EQ(DefaultMinRatio(), 1.25);
 }
 
+TEST(FrozenColumnHints, AHintedStreamDecodesToTheSameValuesAndKeepsTheEncoding) {
+    std::vector<uint64_t> a(200), b(200);
+    for (size_t i = 0; i < a.size(); ++i) { a[i] = 1000 + i * 3; b[i] = 900000 + i * 3; }
+    columns::StreamHint hint;
+    std::string full, hinted;
+    const Encoding first = columns::EncodeStream(a, 8, full, &hint, true);
+    const Encoding second = columns::EncodeStream(b, 8, hinted, &hint, false);
+    EXPECT_EQ(second, first);
+    std::vector<uint64_t> back(b.size());
+    ASSERT_TRUE(columns::DecodeStream(second, hinted, 8, back));
+    EXPECT_EQ(back, b);
+}
+
+TEST(FrozenColumnHints, ABlockOfLongRunsTakesRunLengthThoughTheHintStillFits) {
+    std::vector<uint64_t> scattered(200), runs(200);
+    std::mt19937_64 gen(7);
+    for (uint64_t &v : scattered) v = gen() % (1u << 30);
+    for (size_t i = 0; i < runs.size(); ++i) runs[i] = i % 50 == 0 ? gen() % (1u << 30) : runs[i - 1];
+    columns::StreamHint hint;
+    std::string out;
+    const Encoding hinted = columns::EncodeStream(scattered, 8, out, &hint, true);
+    ASSERT_NE(hinted, Encoding::kRunLength);
+    ASSERT_EQ(columns::EncodeStream(runs, 8, out, &hint, false), Encoding::kRunLength);
+    std::vector<uint64_t> back(runs.size());
+    ASSERT_TRUE(columns::DecodeStream(Encoding::kRunLength, out, 8, back));
+    EXPECT_EQ(back, runs);
+    EXPECT_EQ(hint.encoding, static_cast<uint8_t>(hinted));   // the next block of the old shape needs no search
+}
+
+TEST(FrozenColumnHints, ValuesTheHintDoesNotSuitAreSearchedAgainAndEndNoLargerThanAFullSearch) {
+    std::vector<uint64_t> steady(200), noisy(200);
+    std::mt19937_64 gen(5);
+    for (size_t i = 0; i < steady.size(); ++i) { steady[i] = i; noisy[i] = Bits(static_cast<double>(gen() % 1000000) / 100.0); }
+    columns::StreamHint hint;
+    std::string out, full;
+    (void)columns::EncodeStream(steady, 8, out, &hint, true);
+    const Encoding got = columns::EncodeStream(noisy, 8, out, &hint, false);
+    const Encoding best = columns::EncodeStream(noisy, 8, full);
+    EXPECT_EQ(got, best);
+    EXPECT_EQ(out, full);
+    EXPECT_EQ(hint.encoding, static_cast<uint8_t>(best));
+}
+
 }  // namespace

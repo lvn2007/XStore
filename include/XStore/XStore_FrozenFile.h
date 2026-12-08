@@ -31,7 +31,7 @@ namespace xstore::frozen {
 // ---- operations (Task 3) ----
 
 // The steps of freeze and thaw after which a test can "crash" the process by throwing from the hook. Production never sets one.
-// kMapSaved: the .frz has been saved (freeze) or durably removed (thaw).
+// kMapSaved: the .frz has been durably removed (a freeze and a thaw alike).
 enum class Step { kJournalWritten, kDataWritten, kHolePunched, kDataSynced, kMapSaved,
                   kPoisonStored,       // in a fail-stop: the checkpointer poisoned, the file not yet marked failed
                   kRemovalUnlinked };  // in RemoveDB / RemoveDBFiles: data files unlinked and dropped from the caches, freeze maps not yet dealt with
@@ -43,20 +43,21 @@ void Reached(Step step);   // runs the hook
 // its first half,
 // kRestoreWrite the write of an undo, kSave the .frz save (not as a directory sync failure), kJournalRead the read of a journal (start-up, and the
 // look at an existing one before a new record is written), kJournalRemove / kFrzRemove the unlink of a removed year's .fjr / .frz
-// (RemoveYearFreezeFiles). kThawRemove is a thaw's removal of the .frz (reached only when it is not already known to be gone).
+// (RemoveYearFreezeFiles). kCommitRemove is a freeze's or thaw's removal of the .frz (reached only when it is not already known to be gone).
 enum class FaultPoint { kJournalSync, kJournalWrite, kDataWrite, kPunch, kPartialWrite, kDataSync, kRestoreWrite, kSave, kJournalClear, kJournalRead,
-                        kJournalRemove, kFrzRemove, kThawRemove };
+                        kJournalRemove, kFrzRemove, kCommitRemove, kSaveDirSync };
 void SetFaultHookForTests(std::function<bool(FaultPoint)> hook);
 
 // The minimum saving a frozen image must reach, in percent of its block, and the same as a ratio: 100 / (100 - percent).
 void SetMinSavingPercent(unsigned percent);
 [[nodiscard]] double DefaultMinRatio();
 
-// The method choice of one year file during one Freeze call (spec 2026-11-29, "Choosing a method").
+// The method and column choices of one database, kept between Freeze calls (spec 2026-11-29, "Choosing a method"; spec 2026-12-07).
 struct MethodChooser {
     uint32_t encoded = 0;                     // blocks encoded so far: every FREEZE_SAMPLE_EVERY-th of them is a sample
     Method current = Method::kZstdRows;       // the smallest method of the last sample
     Method frozen_with = Method::kZstdRows;   // the method of the last block frozen
+    ColumnHints hints;                        // the column method's remembered encodings
 };
 
 struct Options {
@@ -81,6 +82,11 @@ enum class FreezeResult { kFrozen, kAlreadyFrozen, kNotFreezable, kNotCompressib
 // Compresses one freeze block in place. Holds the WRITE range lock of the whole block and the file's op mutex throughout (Stage 1; Stage 2's freezer
 // compresses without the lock and checks a write generation instead). kNotCompressible: no offered method reached min_ratio, or the block holds no rows.
 [[nodiscard]] FreezeResult FreezeBlock(int fd, FreezeMap &map, uint64_t block, const Options &options = {});
+// A freeze or thaw removes the .frz rather than rewriting it per block; this writes it back after a run of them (takes the map's op_mutex). A
+// failed save only warns: the next start rebuilds the map from the blocks.
+void SaveAfterRun(FreezeMap &map);
+// Blocks encoded with the choices FreezeDatabase remembers for this database (upper-case name); 0 when it remembers none.
+[[nodiscard]] uint32_t BlocksRememberedForTests(const std::string &db_name);
 // Writes the block's raw rows back (zero pages stay holes). True also when the block was already raw. False: not thawed (a damaged image, an I/O
 // error, a failed file, or a retired map: callers that must tell the last one apart test map.retired() after a false return).
 // FreezeBlock and ThawBlock throw std::bad_alloc only while no whole journal record exists (nothing was changed). Out of memory after that is

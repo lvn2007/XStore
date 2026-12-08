@@ -161,20 +161,8 @@ bool AsDecimal(uint64_t bits, double scale, int64_t &integer) {
     return std::bit_cast<uint64_t>(static_cast<double>(integer) / scale) == bits;
 }
 
-// The decimal form of a stream: the exponent, each value as a scaled integer, and the positions that have none. False: more than 1/8 have none.
-bool ScaleDecimals(std::span<const uint64_t> values, unsigned &exponent, std::vector<uint64_t> &integers, std::vector<uint16_t> &exceptions) {
-    const size_t limit = values.size() / 8;
-    size_t best = values.size() + 1;
-    for (unsigned e = 0; e <= MAX_EXPONENT && best != 0; ++e) {
-        size_t missed = 0;
-        int64_t ignored = 0;
-        for (size_t i = 0; i < values.size() && missed <= limit; ++i) missed += AsDecimal(values[i], POWERS_OF_TEN[e], ignored) ? 0u : 1u;
-        if (missed < best) {
-            best = missed;
-            exponent = e;
-        }
-    }
-    if (best > limit) return false;
+// The values as integers at one exponent, and the positions that have none. False: more than 1/8 have none.
+bool ScaleAt(std::span<const uint64_t> values, unsigned exponent, std::vector<uint64_t> &integers, std::vector<uint16_t> &exceptions) {
     const double scale = POWERS_OF_TEN[exponent];
     int64_t previous = 0;
     for (const uint64_t value : values) {
@@ -187,7 +175,23 @@ bool ScaleDecimals(std::span<const uint64_t> values, unsigned &exponent, std::ve
         if (AsDecimal(values[i], scale, integer)) previous = integer; else exceptions.push_back(static_cast<uint16_t>(i));
         integers[i] = static_cast<uint64_t>(previous);
     }
-    return true;
+    return exceptions.size() <= values.size() / 8;
+}
+
+// The decimal form of a stream at its best exponent. False: more than 1/8 of the values have none.
+bool ScaleDecimals(std::span<const uint64_t> values, unsigned &exponent, std::vector<uint64_t> &integers, std::vector<uint16_t> &exceptions) {
+    const size_t limit = values.size() / 8;
+    size_t best = values.size() + 1;
+    for (unsigned e = 0; e <= MAX_EXPONENT && best != 0; ++e) {
+        size_t missed = 0;
+        int64_t ignored = 0;
+        for (size_t i = 0; i < values.size() && missed <= limit; ++i) missed += AsDecimal(values[i], POWERS_OF_TEN[e], ignored) ? 0u : 1u;
+        if (missed < best) {
+            best = missed;
+            exponent = e;
+        }
+    }
+    return best <= limit && ScaleAt(values, exponent, integers, exceptions);
 }
 
 void EncodeDecimal(std::span<const uint64_t> values, unsigned exponent, std::span<const uint64_t> integers, std::span<const uint16_t> exceptions,
@@ -321,10 +325,12 @@ bool Decode(Encoding encoding, std::string_view data, unsigned width, size_t cou
     return false;
 }
 
-}  // namespace
+bool AllSame(std::span<const uint64_t> values) {
+    return std::all_of(values.begin(), values.end(), [&](uint64_t v) { return v == values[0]; });
+}
 
-Encoding EncodeStream(std::span<const uint64_t> values, unsigned width, std::string &out) {
-    if (std::all_of(values.begin(), values.end(), [&](uint64_t v) { return v == values[0]; })) {
+Encoding SearchStream(std::span<const uint64_t> values, unsigned width, std::string &out) {
+    if (AllSame(values)) {
         out.clear();
         PutValue(out, values[0], width);
         return Encoding::kConstant;
@@ -356,6 +362,58 @@ Encoding EncodeStream(std::span<const uint64_t> values, unsigned width, std::str
     consider(Encoding::kIntegerFor);
     EncodeInteger(values, true, trial);
     consider(Encoding::kIntegerDelta);
+    return best;
+}
+
+// The hinted encoding only. False: it does not apply to these values, or its output is more than a tenth (plus 16 bytes) over what the search got.
+bool EncodeHinted(std::span<const uint64_t> values, unsigned width, const StreamHint &hint, std::string &out) {
+    const Encoding encoding = static_cast<Encoding>(hint.encoding);
+    switch (encoding) {
+        case Encoding::kRaw: EncodeRaw(values, width, out); break;
+        case Encoding::kRunLength:
+            if (!EncodeRunLength(values, width, out)) return false;
+            break;
+        case Encoding::kDictionary:
+            if (!EncodeDictionary(values, width, out)) return false;
+            break;
+        case Encoding::kDecimalFor:
+        case Encoding::kDecimalDelta: {
+            thread_local std::vector<uint64_t> integers;
+            thread_local std::vector<uint16_t> exceptions;
+            if (!ScaleAt(values, hint.exponent, integers, exceptions)) return false;
+            EncodeDecimal(values, hint.exponent, integers, exceptions, encoding == Encoding::kDecimalDelta, out);
+            break;
+        }
+        case Encoding::kIntegerFor: EncodeInteger(values, false, out); break;
+        case Encoding::kIntegerDelta: EncodeInteger(values, true, out); break;
+        case Encoding::kConstant:
+        case Encoding::kShuffledZstd: return false;   // a constant stream is found before; the other is the rest stream's
+    }
+    const uint64_t expected = uint64_t{hint.bytes} * values.size() / hint.count;
+    return out.size() <= expected + expected / 10 + 16;
+}
+
+}  // namespace
+
+Encoding EncodeStream(std::span<const uint64_t> values, unsigned width, std::string &out, StreamHint *hint, bool search) {
+    if (hint != nullptr && !search && hint->width == width && hint->count != 0 && !AllSame(values) && EncodeHinted(values, width, *hint, out)) {
+        const Encoding hinted = static_cast<Encoding>(hint->encoding);
+        // A column can turn into long runs for a block and back; the hint's size guard cannot see that, and run length is one pass that gives up early.
+        thread_local std::string runs;
+        if (hinted != Encoding::kRunLength && width != 1 && EncodeRunLength(values, width, runs) && runs.size() < out.size()) {
+            out.swap(runs);
+            return Encoding::kRunLength;
+        }
+        return hinted;
+    }
+    const Encoding best = SearchStream(values, width, out);
+    if (hint != nullptr) {
+        hint->width = static_cast<uint8_t>(width);
+        hint->encoding = static_cast<uint8_t>(best);
+        hint->exponent = best == Encoding::kDecimalFor || best == Encoding::kDecimalDelta ? static_cast<uint8_t>(out[0]) : 0;
+        hint->bytes = static_cast<uint32_t>(out.size());
+        hint->count = static_cast<uint32_t>(values.size());
+    }
     return best;
 }
 
@@ -448,7 +506,7 @@ ColumnLayout ColumnsOf(const layout::RowLayout &rows) {
     return out;
 }
 
-bool EncodeColumns(const char *rows, uint32_t row_count, uint32_t row_length, const ColumnLayout &cells, std::string &out) {
+bool EncodeColumns(const char *rows, uint32_t row_count, uint32_t row_length, const ColumnLayout &cells, std::string &out, ColumnHints *hints) {
     if (row_count == 0 || row_count > COLUMNS_MAX_ROWS || row_length == 0 || row_length > UINT16_MAX) return false;
     const size_t length = row_length;
 
@@ -507,7 +565,12 @@ bool EncodeColumns(const char *rows, uint32_t row_count, uint32_t row_length, co
 
     std::vector<uint64_t> values(row_count);
     std::string stream;
-    for (const Stream &s : streams) {
+    const bool search = hints == nullptr || hints->blocks % XStoreTunables::FREEZE_COLUMN_SEARCH_EVERY == 0;
+    if (hints != nullptr && hints->streams.size() < streams.size()) hints->streams.resize(streams.size());
+    for (size_t i = 0; i < streams.size(); ++i) {
+        const Stream &s = streams[i];
+        columns::StreamHint *hint = hints == nullptr ? nullptr : &hints->streams[i];
+        if (hint != nullptr && hint->offset != s.offset) *hint = columns::StreamHint{.offset = static_cast<uint16_t>(s.offset)};
         const unsigned unused_bits = 64 - 8 * s.width;
         for (size_t r = 0; r < row_count; ++r) {
             uint64_t v = 0;
@@ -515,7 +578,7 @@ bool EncodeColumns(const char *rows, uint32_t row_count, uint32_t row_length, co
             if (s.is_signed) v = static_cast<uint64_t>(static_cast<int64_t>(v << unused_bits) >> unused_bits);
             values[r] = v;
         }
-        const Encoding encoding = columns::EncodeStream(values, s.width, stream);
+        const Encoding encoding = columns::EncodeStream(values, s.width, stream, hint, search);
         directory.push_back(static_cast<char>(encoding));
         PutVarint(directory, stream.size());
         data += stream;
@@ -546,6 +609,7 @@ bool EncodeColumns(const char *rows, uint32_t row_count, uint32_t row_length, co
 
     out += directory;
     out += data;
+    if (hints != nullptr) ++hints->blocks;
     return true;
 }
 

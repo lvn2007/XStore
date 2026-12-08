@@ -37,6 +37,9 @@ at least as new as the last one acked 100 ms before the cut, and the server must
 "Redid an interrupted freeze/thaw" lines (zero means no cut landed inside an operation) and runs the negative control.
 A fifth kind, `removal`, cuts the first flushes of the write that follows a freeze: its first thaw removes `<year>.frz`, which must be
 durably gone before the journal is cleared (a build that removes it afterwards must fail).
+A sixth, `first`, does the same for a freeze: the first block of a call removes the `.frz` the call before it wrote back.
+A seventh, `latequiet`, cuts the quiet time after the write that follows a freeze. A `Freeze` or thaw call ends by writing the `.frz` back, whose
+flushes also make an unflushed journal clear durable; only here does a build without the journal-clear flush lose data.
 Same prerequisites and `XS_SSH` as `logw_run.py`; it cannot overlap a `logw_run.py` or `fault_run.py` run.
 
 To check that the test can fail at all, run it on server builds with one flush removed from `XStore_FrozenFile.cpp` (journal write,

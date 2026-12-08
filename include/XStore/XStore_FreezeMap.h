@@ -121,6 +121,9 @@ public:
     [[nodiscard]] bool RemoveFrz(bool *dir_sync_failed = nullptr) const;
     // Under op_mutex(). The .frz is durably gone: set by a RemoveFrz() that succeeded, cleared by every Save().
     [[nodiscard]] bool frz_removed() const { return frz_removed_; }
+    // Saves the .frz if this map removed it, holds frozen blocks and is neither failed, retired nor kept. A failed save warns (the next start
+    // rebuilds). False only for a failed directory sync, which is never retried: the caller must fail the map. op_mutex held.
+    [[nodiscard]] bool SaveIfRemoved();
     // Under op_mutex(). Whether this map already synced the journal's directory entry (the .fjr is truncated between operations and unlinked only
     // with its year).
     [[nodiscard]] bool journal_synced() const { return journal_synced_; }

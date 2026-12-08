@@ -1,12 +1,16 @@
 // The operator command of cold-block compression: freeze (or thaw) every freezable block of a database's year files, or of one year. A Stage 1
-// stand-in for the Stage 2 freezer: it runs on the calling thread and holds each block's WRITE lock for the block's compress and about six flushes
-// (tens of milliseconds on consumer NVMe), so a big database is frozen in several calls with max_blocks.
+// stand-in for the Stage 2 freezer: it runs on the calling thread and holds each block's WRITE lock for the block's compress and about three flushes
+// (about ten milliseconds on consumer NVMe), so a big database is frozen in several calls with max_blocks. A year's .frz is removed by its first
+// block and written back once, when the call is done with the year.
 #include <sys/stat.h>
 
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <mutex>
 #include <optional>
+#include <string>
+#include <unordered_map>
 
 #include <spdlog/spdlog.h>
 
@@ -23,7 +27,26 @@ uint64_t DiskBytesOf(const std::string &path) {
     return stat(path.c_str(), &st) == 0 ? static_cast<uint64_t>(st.st_blocks) * 512 : 0;
 }
 
+// What compressed each database best, kept between calls (spec 2026-12-07). In memory only: after a restart the first block searches again. A record
+// left by a removed database is harmless, it is matched by cell offset and width and dropped when its output comes out larger.
+struct FreezeMemory {
+    std::mutex mutex;
+    std::unordered_map<std::string, xstore::frozen::MethodChooser> by_db;
+};
+
+FreezeMemory &Memory() {
+    static FreezeMemory &memory = *new FreezeMemory();   // leaked, like the freeze registry: a freezer thread may outlive static destruction
+    return memory;
+}
+
 }  // namespace
+
+uint32_t xstore::frozen::BlocksRememberedForTests(const std::string &db_name) {
+    FreezeMemory &memory = Memory();
+    std::lock_guard<std::mutex> lock(memory.mutex);
+    const auto it = memory.by_db.find(db_name);
+    return it == memory.by_db.end() ? 0 : it->second.encoded;
+}
 
 XStore_Proto::Freeze_REP XStore::FreezeDatabase(std::string_view db_name_view, uint32_t year_filter, bool thaw, uint32_t max_blocks) {
     XStore_Proto::Freeze_REP rep;
@@ -64,6 +87,12 @@ XStore_Proto::Freeze_REP XStore::FreezeDatabase(std::string_view db_name_view, u
     }
     if (ec) return reply("[ERROR] ", fmt::format("Unable to list the DB's directory: {}", ec.message()));
     std::sort(years.begin(), years.end());
+    xstore::frozen::MethodChooser chooser;   // a copy: two freezes of one database at once only overwrite each other's records
+    {
+        FreezeMemory &memory = Memory();
+        std::lock_guard<std::mutex> lock(memory.mutex);
+        chooser = memory.by_db[db_name];
+    }
     std::string aborted;   // years left alone: being removed or replaced (retired map), failed, or of another row length (plan amendments F3, F4, F5)
     // A year takes part in the removal handshake while it is set up and during each block (as an indexer pass does): a removal that covers it waits for
     // the block in progress (so no freeze or thaw has its files pulled away, which would fail-stop it), and no further one starts.
@@ -99,7 +128,6 @@ XStore_Proto::Freeze_REP XStore::FreezeDatabase(std::string_view db_name_view, u
             rep.set_diskbytesbefore(rep.diskbytesbefore() + DiskBytesOf(path));
             map = xstore::frozen::FreezeRegistry::Instance().GetOrCreate(path, row_length, file_rows);
         }
-        xstore::frozen::MethodChooser chooser;
         xstore::frozen::Options options;
         options.columns = columns ? &*columns : nullptr;
         options.chooser = &chooser;
@@ -142,8 +170,17 @@ XStore_Proto::Freeze_REP XStore::FreezeDatabase(std::string_view db_name_view, u
                 }
             }
         }
-        if (abort_year) abort_note(year);
+        {
+            const YearHold hold(year_key);
+            if (hold.held) xstore::frozen::SaveAfterRun(*map);   // once per year and call, not once per block
+        }
+        if (abort_year || map->failed()) abort_note(year);
         rep.set_diskbytesafter(rep.diskbytesafter() + DiskBytesOf(path));
+    }
+    if (!thaw) {
+        FreezeMemory &memory = Memory();
+        std::lock_guard<std::mutex> lock(memory.mutex);
+        memory.by_db[db_name] = std::move(chooser);
     }
     std::string methods;
     for (const xstore::frozen::Method method : xstore::frozen::METHODS) {

@@ -12,6 +12,7 @@
 namespace xstore::frozen {
 
 struct ColumnLayout;   // XStore_FrozenColumns.h
+struct ColumnHints;    // XStore_FrozenColumns.h
 
 inline constexpr uint8_t BLOCK_MAGIC = 0xFB;
 inline constexpr uint8_t BLOCK_VERSION = 1;
@@ -48,8 +49,9 @@ static_assert(std::is_trivially_copyable_v<BlockHeader>);
 // Builds the image of `rows` (raw_length bytes, row_count rows of raw_length / row_count bytes) with `method`. columns: the database's cell layout,
 // needed by kColumns only. False: the method cannot encode this block, or zstd failed; image then holds nothing usable. The image may be as large as
 // the block or larger: ImageSavesEnough decides.
+// hints (kColumns only): column encodings remembered between blocks, see XStore_FrozenColumns.h.
 [[nodiscard]] bool EncodeBlock(Method method, const char *rows, uint32_t raw_length, uint32_t row_count, uint64_t sequence,
-                               const ColumnLayout *columns, std::string &image);
+                               const ColumnLayout *columns, std::string &image, ColumnHints *hints = nullptr);
 
 // An image may replace its block only when it is smaller than it and image_bytes * min_ratio <= raw_length.
 [[nodiscard]] bool ImageSavesEnough(size_t image_bytes, uint32_t raw_length, double min_ratio);

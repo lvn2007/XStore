@@ -10,7 +10,32 @@
 #include <string_view>
 #include <vector>
 
+namespace xstore::frozen::columns {
+
+enum class Encoding : uint8_t {
+    kRaw = 0, kConstant = 1, kRunLength = 2, kDictionary = 3, kDecimalFor = 4, kDecimalDelta = 5, kIntegerFor = 6, kIntegerDelta = 7,
+    kShuffledZstd = 8   // the rest stream only
+};
+
+// What won a column stream's last full search. width 0: no record. offset is filled by EncodeColumns.
+struct StreamHint {
+    uint32_t bytes = 0;     // output size at that search
+    uint32_t count = 0;     // values it was measured on
+    uint16_t offset = 0;
+    uint8_t width = 0;
+    uint8_t encoding = 0;
+    uint8_t exponent = 0;   // decimal encodings
+};
+
+}  // namespace xstore::frozen::columns
+
 namespace xstore::frozen {
+
+// The records of one database's column streams, by stream index. blocks: blocks encoded with them.
+struct ColumnHints {
+    std::vector<columns::StreamHint> streams;
+    uint32_t blocks = 0;
+};
 
 // A fixed-offset cell of a row slot that the column method splits out.
 struct ColumnCell {
@@ -33,8 +58,9 @@ struct ColumnLayout {
 inline constexpr uint32_t COLUMNS_MAX_ROWS = 65535;
 
 // Appends the column payload of row_count slots of row_length bytes to out. False: the layout does not fit the slot, row_count is 0 or above
-// COLUMNS_MAX_ROWS, or zstd failed.
-[[nodiscard]] bool EncodeColumns(const char *rows, uint32_t row_count, uint32_t row_length, const ColumnLayout &cells, std::string &out);
+// COLUMNS_MAX_ROWS, or zstd failed. hints: encodings remembered from earlier blocks, used and updated; null searches every stream.
+[[nodiscard]] bool EncodeColumns(const char *rows, uint32_t row_count, uint32_t row_length, const ColumnLayout &cells, std::string &out,
+                                 ColumnHints *hints = nullptr);
 
 // Writes row_count * row_length bytes to rows. kCorrupt: an inconsistent payload. Never reads outside the payload or writes outside rows.
 // Allocation failures throw std::bad_alloc (DecodeBlock turns them into kNoMemory).
@@ -44,14 +70,11 @@ inline constexpr uint32_t COLUMNS_MAX_ROWS = 65535;
 
 namespace xstore::frozen::columns {
 
-enum class Encoding : uint8_t {
-    kRaw = 0, kConstant = 1, kRunLength = 2, kDictionary = 3, kDecimalFor = 4, kDecimalDelta = 5, kIntegerFor = 6, kIntegerDelta = 7,
-    kShuffledZstd = 8   // the rest stream only
-};
-
 // Replaces out with the smallest encoding of `values` (at least one, at most 65535), each `width` (1, 2, 4 or 8) bytes in the slot and read into 64
-// bits. Width 1 is constant or raw; the decimal encodings are tried at width 8 only.
-[[nodiscard]] Encoding EncodeStream(std::span<const uint64_t> values, unsigned width, std::string &out);
+// bits. Width 1 is constant or raw; the decimal encodings are tried at width 8 only. With a hint and !search: only the hinted encoding, unless it
+// does not apply or came out much larger than at its search. A search updates the hint.
+[[nodiscard]] Encoding EncodeStream(std::span<const uint64_t> values, unsigned width, std::string &out, StreamHint *hint = nullptr,
+                                    bool search = true);
 
 // Decodes values.size() values; only their low `width` bytes are meaningful. False: data is not a stream of this encoding, width and count.
 [[nodiscard]] bool DecodeStream(Encoding encoding, std::string_view data, unsigned width, std::span<uint64_t> values);

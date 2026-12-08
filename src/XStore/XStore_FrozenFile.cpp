@@ -342,25 +342,12 @@ bool ClearOrFailStop(FreezeMap &map, uint64_t block, const char *what) {
     return false;
 }
 
-// The .frz is a cache of the blocks: a failed save removes it durably and start-up rebuilds from the blocks (frozen.marker says to). A failed directory
-// sync is not retried, and a removal that fails leaves a stale .frz: both fail-stop.
-bool SaveOrForget(FreezeMap &map, uint64_t block) {
-    bool dir_sync_failed = false;
-    if (!Fail(FaultPoint::kSave) && map.Save(&dir_sync_failed)) return true;
-    if (!dir_sync_failed && map.RemoveFrz(&dir_sync_failed)) {
-        spdlog::warn("[FREEZE] - Could not save the freeze map of {}; removed it, the next start rebuilds it from the blocks", map.data_path());
-        return true;
-    }
-    FailStop(map, block, "freeze map save", errno);
-    return false;
-}
-
-// A thaw removes the .frz instead of rewriting it: start-up rebuilds a missing one from the blocks under frozen.marker. It must be durably gone
-// before the journal is cleared (one that survived and lists the block frozen would read its raw rows as a damaged image), so a failure is
-// fail-stop. Nothing to do when this map removed it and has not saved since.
-bool RemoveFrzForThaw(FreezeMap &map, uint64_t block) {
+// A freeze or thaw removes the .frz instead of rewriting it: the file is a cache of the blocks, and start-up rebuilds a missing one under
+// frozen.marker. It must be durably gone before the journal is cleared (one that survived would read a new image as rows, or a thawed block's rows
+// as a damaged image), so a failure is fail-stop. Nothing to do when this map removed it and has not saved since.
+bool RemoveFrzForCommit(FreezeMap &map, uint64_t block) {
     if (map.frz_removed()) return true;
-    if (!Fail(FaultPoint::kThawRemove) && map.EnsureMarker() && map.RemoveFrz()) return true;
+    if (!Fail(FaultPoint::kCommitRemove) && map.EnsureMarker() && map.RemoveFrz()) return true;
     FailStop(map, block, "freeze map removal", errno);
     return false;
 }
@@ -433,15 +420,11 @@ bool UndoThaw(int fd, const Geometry &g, uint64_t block, const std::string &imag
     return fdatasync(fd) == 0;
 }
 
-// After the data file is synced: publish a freeze and save the map (a thaw removes the file instead), clear the journal, then publish a thaw (D1:
-// SetRaw only after the clear). False: fail-stopped.
+// After the data file is synced: publish a freeze, make sure the .frz is gone, clear the journal, then publish a thaw (D1: SetRaw only after the
+// clear). False: fail-stopped.
 bool Commit(FreezeMap &map, Kind kind, uint64_t block, uint32_t image_length, uint64_t sequence) {
-    if (kind == Kind::kFreeze) {
-        map.SetFrozen(block, image_length, sequence);
-        if (!SaveOrForget(map, block)) return false;
-    } else if (!RemoveFrzForThaw(map, block)) {
-        return false;
-    }
+    if (kind == Kind::kFreeze) map.SetFrozen(block, image_length, sequence);
+    if (!RemoveFrzForCommit(map, block)) return false;
     Reached(Step::kMapSaved);
     if (!ClearOrFailStop(map, block, kind == Kind::kFreeze ? "freeze journal clear" : "thaw journal clear")) return false;
     if (kind == Kind::kThaw) map.SetRaw(block, sequence);
@@ -548,7 +531,10 @@ bool ChooseImage(const std::string &raw, uint32_t row_count, uint64_t sequence, 
     bool found = false;
     for (const Method candidate : METHODS) {
         if ((options.methods & MethodBit(candidate)) == 0 || (!sample && candidate != chooser->current)) continue;
-        if (!EncodeBlock(candidate, raw.data(), static_cast<uint32_t>(raw.size()), row_count, sequence, options.columns, trial)) continue;
+        if (!EncodeBlock(candidate, raw.data(), static_cast<uint32_t>(raw.size()), row_count, sequence, options.columns, trial,
+                         chooser == nullptr ? nullptr : &chooser->hints)) {
+            continue;
+        }
         if (!found || trial.size() < image.size()) {
             image.swap(trial);
             method = candidate;
@@ -560,6 +546,13 @@ bool ChooseImage(const std::string &raw, uint32_t row_count, uint64_t sequence, 
         if (sample && found) chooser->current = method;
     }
     return found;
+}
+
+void SaveAfterRun(FreezeMap &map) {
+    std::lock_guard<std::mutex> op(map.op_mutex());
+    if (Fail(FaultPoint::kSave)) return;
+    // Writers are live here, so a failed directory sync is the full fail-stop: the WAL checkpointer is poisoned before they are refused.
+    if (Fail(FaultPoint::kSaveDirSync) || !map.SaveIfRemoved()) FailStop(map, FreezeMap::NO_BLOCK, "freeze map save", EIO);
 }
 
 FreezeResult FreezeBlock(int fd, FreezeMap &map, uint64_t block, const Options &options) {

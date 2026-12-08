@@ -89,10 +89,13 @@ protected:
         Options options;
         options.methods = methods;
         if (methods == MethodBit(Method::kColumns)) options.columns = &columns;
-        return xstore::frozen::FreezeBlock(file, target, block, options);
+        return FreezeBlock(file, target, block, options);
     }
+    // Like a Freeze call of one block: the .frz the freeze removed is written back (xstore::frozen::FreezeBlock alone leaves it removed).
     FreezeResult FreezeBlock(int file, FreezeMap &target, uint64_t block, const Options &options) const {
-        return xstore::frozen::FreezeBlock(file, target, block, options);
+        const FreezeResult result = xstore::frozen::FreezeBlock(file, target, block, options);
+        SaveAfterRun(target);
+        return result;
     }
     // A brand-new file, map and scratch directory (the crash tests run several scenarios in one test body). The old ScratchDir must be gone BEFORE
     // the new one is made: its destructor restores the working directory it saw at construction.
@@ -484,7 +487,7 @@ TEST_F(FrozenFileTest, OnlyTheFirstThawAfterASaveRemovesTheFrz) {
     int removals = 0, saves = 0;
     for (const uint64_t block : {1u, 2u, 9u}) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
     SetFaultHookForTests([&](FaultPoint point) {
-        if (point == FaultPoint::kThawRemove) ++removals;
+        if (point == FaultPoint::kCommitRemove) ++removals;
         if (point == FaultPoint::kSave) ++saves;
         return false;
     });
@@ -513,6 +516,44 @@ TEST_F(FrozenFileTest, AShutdownWriteBackListsExactlyTheStillFrozenBlocks) {
     }
     ASSERT_TRUE(ThawBlock(fd, *map, 1));
     EXPECT_FALSE(FreezeMap::FrzExists(path)) << "a thaw after the write-back removes it again";
+}
+
+TEST_F(FrozenFileTest, AFreezeRemovesTheFrzBeforeItClearsTheJournalAndTheRunWritesItBackOnce) {
+    ASSERT_EQ(xstore::frozen::FreezeBlock(fd, *map, 0, Options{}), FreezeResult::kFrozen);
+    SaveAfterRun(*map);
+    ASSERT_TRUE(FreezeMap::FrzExists(path));
+    bool checked = false;
+    int saves = 0;
+    SetFaultHookForTests([&](FaultPoint point) {
+        if (point == FaultPoint::kSave) ++saves;
+        return false;
+    });
+    SetStepHookForTests([&](Step step) {
+        if (step != Step::kMapSaved) return;
+        checked = true;
+        EXPECT_FALSE(FreezeMap::FrzExists(path)) << "gone before the journal clear";
+        EXPECT_FALSE(JournalBytes().empty()) << "the journal still holds the record";
+    });
+    ASSERT_EQ(xstore::frozen::FreezeBlock(fd, *map, 1, Options{}), FreezeResult::kFrozen);
+    SetStepHookForTests({});
+    ASSERT_EQ(xstore::frozen::FreezeBlock(fd, *map, 2, Options{}), FreezeResult::kFrozen);
+    EXPECT_TRUE(checked);
+    EXPECT_EQ(saves, 0) << "a freeze never saves";
+    EXPECT_FALSE(FreezeMap::FrzExists(path));
+    SaveAfterRun(*map);
+    EXPECT_EQ(saves, 1);
+    FreezeMap saved(path, ROW_LENGTH, rows);
+    ASSERT_TRUE(saved.Load());
+    for (uint64_t block = 0; block < saved.block_count(); ++block) EXPECT_EQ(saved.FrozenLength(block), map->FrozenLength(block)) << "block " << block;
+}
+
+TEST_F(FrozenFileTest, ADirectorySyncFailureInTheWriteBackAfterARunFailStops) {
+    ASSERT_EQ(xstore::frozen::FreezeBlock(fd, *map, 0, Options{}), FreezeResult::kFrozen);
+    SetFaultHookForTests([](FaultPoint point) { return point == FaultPoint::kSaveDirSync; });
+    SaveAfterRun(*map);
+    SetFaultHookForTests({});
+    EXPECT_TRUE(map->failed());
+    EXPECT_TRUE(walring::Checkpointer::Instance().Poisoned()) << "writers are live: no refused record may be trimmed";
 }
 
 TEST_F(FrozenFileTest, AShutdownWriteBackSkipsFullyThawedFailedAndRetiredMaps) {
@@ -545,7 +586,7 @@ TEST_F(FrozenFileTest, AShutdownWriteBackSkipsFullyThawedFailedAndRetiredMaps) {
 TEST_F(FrozenFileTest, AThawWhoseFrzRemovalFailsFailsTheFileAndARestartCompletesIt) {
     ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
     ASSERT_EQ(FreezeBlock(fd, *map, 2), FreezeResult::kFrozen);
-    SetFaultHookForTests([](FaultPoint point) { return point == FaultPoint::kThawRemove; });
+    SetFaultHookForTests([](FaultPoint point) { return point == FaultPoint::kCommitRemove; });
     EXPECT_FALSE(ThawBlock(fd, *map, 1));
     SetFaultHookForTests({});
     EXPECT_TRUE(map->IsFrozen(1));

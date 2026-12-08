@@ -9,6 +9,7 @@
 #include <fstream>
 #include <thread>
 
+#include "include/XStore/XStore_FrozenFile.h"
 #include "XStoreFrozenTestSupport.h"
 
 using namespace xstore_frozen_test;
@@ -922,3 +923,20 @@ TEST(XStoreStartupTest, AFailedStartUpRunsItsRecoveryAgain) {
 }
 
 }  // namespace
+
+TEST_F(XStoreFrozenRestartTest, TheEncodingRecordsOfADatabaseAreKeptBetweenFreezeCalls) {
+    MakeSmallDb("HINTDB", {T0, NEXT_YEAR_TS});
+    ASSERT_EQ(store->FreezeDatabase("HINTDB", 0, false, 1).blockschanged(), 1u);
+    const uint32_t after_first = xstore::frozen::BlocksRememberedForTests("HINTDB");
+    ASSERT_GT(after_first, 0u);
+    ASSERT_EQ(store->FreezeDatabase("HINTDB", 0, false, 0).blockschanged(), 1u);
+    EXPECT_GT(xstore::frozen::BlocksRememberedForTests("HINTDB"), after_first) << "the second call started over";
+    ExpectSmallRows("HINTDB", T0);
+    ExpectSmallRows("HINTDB", NEXT_YEAR_TS);
+}
+
+TEST_F(XStoreFrozenRestartTest, AFreezeCallThatStopsEarlyStillWritesTheFrz) {
+    MakeSmallDb("PARTDB", {T0, NEXT_YEAR_TS});
+    ASSERT_EQ(store->FreezeDatabase("PARTDB", 0, false, 1).blockschanged(), 1u);
+    EXPECT_TRUE(fs::exists(BasePath("PARTDB") + "/2020.frz"));
+}

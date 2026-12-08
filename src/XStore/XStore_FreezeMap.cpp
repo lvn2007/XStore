@@ -428,13 +428,17 @@ void FreezeRegistry::SaveRemovedFrz() {
     }
     for (const auto &map : maps) {   // without the registry lock, as in Drop
         std::lock_guard<std::mutex> op(map->op_mutex_);
-        if (!map->frz_removed_ || map->FrozenCount() == 0 || map->failed() || map->retired() || map->kept()) continue;
-        bool dir_sync_failed = false;
-        if (map->Save(&dir_sync_failed)) continue;
-        // A directory sync is never retried (the sticky rule of XStore_WalCheckpoint.h): a late thaw must not remove this file and trust another.
-        if (dir_sync_failed) map->MarkFailed();
-        spdlog::warn("[FREEZE] - Could not save the freeze map of {} at shutdown; the next start rebuilds it from the blocks", map->data_path());
+        // No writers are left at shutdown, so marking the map is enough: a late thaw must not remove this file and trust another.
+        if (!map->SaveIfRemoved()) map->MarkFailed();
     }
+}
+
+bool FreezeMap::SaveIfRemoved() {
+    if (!frz_removed_ || FrozenCount() == 0 || failed() || retired() || kept()) return true;
+    bool dir_sync_failed = false;
+    if (Save(&dir_sync_failed)) return true;
+    spdlog::warn("[FREEZE] - Could not save the freeze map of {}; the next start rebuilds it from the blocks", data_path_);
+    return !dir_sync_failed;   // the sticky rule of XStore_WalCheckpoint.h
 }
 
 void FreezeRegistry::Clear() {

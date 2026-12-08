@@ -14,8 +14,8 @@ CTL = "sudo %s/logw_ctl.sh " % W
 BIN = "/home/ubuntu/zmfix/build/XStore"
 CB = "cd ~/fzclient && LD_LIBRARY_PATH=$PWD/lib ./"
 ROWS, DB, MARGIN = 12000, "FZ", 100
-KINDS = ("freeze", "write", "thaw", "quiet", "removal")
-THAW_FLUSHES = 8   # the first flushes of the write that follows a freeze: its first thaw is the only one of the cycle that removes the .frz
+KINDS = ("freeze", "write", "thaw", "quiet", "removal", "first", "latequiet")
+THAW_FLUSHES = 8   # the first flushes of an operation whose first block removes the .frz: a freeze call, or the write that follows one
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT, VARIANT, SECS, PER_KIND = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 
@@ -95,9 +95,10 @@ def check_state(tag, image, cut_ms, totals):
 
 def choose_cuts(client_log, points):
     """points: (entry, ms, 'F' flush or 'M' mark). For each kind, PER_KIND entries inside that kind's operation windows. 'removal' is the
-    write that follows a freeze, and takes only the first THAW_FLUSHES flushes of each such window."""
+    write that follows a freeze and 'first' a freeze call; both take only the first THAW_FLUSHES flushes of each such window. 'latequiet' is the
+    quiet time after that write: no thaw command has saved a .frz since, so only the journal clear's own flush makes the clear durable."""
     windows = {k: [] for k in KINDS}
-    previous = None
+    previous = before = None
     for line in client_log.splitlines():
         part = line.split()
         if part and part[0] == "OP":
@@ -105,15 +106,18 @@ def choose_cuts(client_log, points):
             windows[part[1]].append(window)
             if previous == "freeze" and part[1] == "write":
                 windows["removal"].append(window)
-            previous = part[1]
+            if (before, previous, part[1]) == ("freeze", "write", "quiet"):
+                windows["latequiet"].append(window)
+            before, previous = previous, part[1]
+    windows["first"] = list(windows["freeze"])
     rng, cuts, used = random.Random(PER_KIND), [], set()
-    for kind in sorted(KINDS, key=lambda k: k != "removal"):   # the aimed kind picks first, the others keep their order
-        pad_before, pad_after = (0, 0) if kind == "quiet" else (5, 25)   # client and server clocks: NTP
-        want = ("F", "M") if kind == "quiet" else ("F",)
+    for kind in sorted(KINDS, key=lambda k: k not in ("removal", "first", "latequiet")):   # the aimed kinds pick first, the others keep their order
+        pad_before, pad_after = (0, 0) if kind.endswith("quiet") else (5, 25)   # client and server clocks: NTP
+        want = ("F", "M") if kind.endswith("quiet") else ("F",)
         inside = set()
         for a, b in windows[kind]:
             found = [e for e, ms, t in points if t in want and e not in used and a - pad_before <= ms <= b + pad_after]
-            inside.update(found[:THAW_FLUSHES] if kind == "removal" else found)
+            inside.update(found[:THAW_FLUSHES] if kind in ("removal", "first") else found)
         picked = sorted(rng.sample(sorted(inside), min(PER_KIND, len(inside))))
         used.update(picked)
         log("cuts %s: %d windows, %d candidates, %d picked" % (kind, len(windows[kind]), len(inside), len(picked)))
