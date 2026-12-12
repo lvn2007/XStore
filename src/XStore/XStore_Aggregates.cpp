@@ -318,6 +318,7 @@ void XStore::ScanSegmentWithZoneMapPruning(const std::string &db_base_path, unsi
     uint64_t first_row = first_row_index;
     uint64_t last_row = first_row_index + rows_to_process - 1;
 
+    const xstore::frozen::CellBytes want = xstore::frozen::BytesOfColumn(layout, column_idx);
     for (uint64_t block = BlockIndexForRow(first_row, rows_per_block);
          block <= BlockIndexForRow(last_row, rows_per_block);
          ++block) {
@@ -336,7 +337,7 @@ void XStore::ScanSegmentWithZoneMapPruning(const std::string &db_base_path, unsi
         // Not prunable (no zone-map coverage yet, column past the tracked
         // cap, or the zone map says this block could improve the answer)
         // -- scan it for real.
-        ProcessFileRangeSelect<Cmp>(rows.Rows(block_first_row - first_row, block_row_count), block_row_count, layout, column_idx, best_value, best_data);
+        ProcessFileRangeSelect<Cmp>(rows.Rows(block_first_row - first_row, block_row_count, &want), block_row_count, layout, column_idx, best_value, best_data);
     }
 }
 
@@ -355,6 +356,7 @@ void XStore::AccumulateSegmentWithZoneMapPushdown(const std::string &db_base_pat
     uint64_t first_row = first_row_index;
     uint64_t last_row = first_row_index + rows_to_process - 1;
 
+    const xstore::frozen::CellBytes want = xstore::frozen::BytesOfColumn(layout, column_idx);
     for (uint64_t block = BlockIndexForRow(first_row, rows_per_block);
          block <= BlockIndexForRow(last_row, rows_per_block);
          ++block) {
@@ -383,7 +385,7 @@ void XStore::AccumulateSegmentWithZoneMapPushdown(const std::string &db_base_pat
         uint64_t block_first_row = std::max(first_row, block_own_first_row);
         uint64_t block_last_row = std::min(last_row, block_own_last_row);
         uint64_t block_row_count = block_last_row - block_first_row + 1;
-        ProcessFileRangeAccumulate(rows.Rows(block_first_row - first_row, block_row_count), block_row_count, layout, column_idx, sum_out, valid_count_out, sum_sq_out);
+        ProcessFileRangeAccumulate(rows.Rows(block_first_row - first_row, block_row_count, &want), block_row_count, layout, column_idx, sum_out, valid_count_out, sum_sq_out);
     }
 }
 
@@ -401,6 +403,7 @@ void XStore::ScanSegmentForExistence(const std::string &db_base_path, unsigned s
     uint64_t first_row = first_row_index;
     uint64_t last_row = first_row_index + rows_to_process - 1;
 
+    const xstore::frozen::CellBytes want = xstore::frozen::BytesOfColumn(layout, column_idx);
     for (uint64_t block = BlockIndexForRow(first_row, rows_per_block);
          block <= BlockIndexForRow(last_row, rows_per_block);
          ++block) {
@@ -446,7 +449,7 @@ void XStore::ScanSegmentForExistence(const std::string &db_base_path, unsigned s
         // here: only whether a valid value was found at all matters.
         ValueStruct best_value;
         XStore_Proto::FData best_data;
-        ProcessFileRangeSelect<std::less<long double>>(rows.Rows(block_first_row - first_row, block_row_count), block_row_count, layout, column_idx, best_value, best_data);
+        ProcessFileRangeSelect<std::less<long double>>(rows.Rows(block_first_row - first_row, block_row_count, &want), block_row_count, layout, column_idx, best_value, best_data);
         if (best_value.is_initialized) {
             found_out = true;
             return;
@@ -470,6 +473,7 @@ void XStore::ScanSegmentForOhlc(const std::string &db_base_path, unsigned short 
     uint64_t first_row = first_row_index;
     uint64_t last_row = first_row_index + rows_to_process - 1;
 
+    const xstore::frozen::CellBytes want = xstore::frozen::BytesOfColumn(layout, column_idx);
     for (uint64_t block = BlockIndexForRow(first_row, rows_per_block);
          block <= BlockIndexForRow(last_row, rows_per_block);
          ++block) {
@@ -509,7 +513,7 @@ void XStore::ScanSegmentForOhlc(const std::string &db_base_path, unsigned short 
 
         double local_open = 0.0, local_high = 0.0, local_low = 0.0, local_close = 0.0;
         bool local_open_set = false, local_high_low_set = false, local_close_set = false;
-        ProcessFileRangeOhlc(rows.Rows(block_first_row - first_row, block_row_count), block_row_count, layout, column_idx,
+        ProcessFileRangeOhlc(rows.Rows(block_first_row - first_row, block_row_count, &want), block_row_count, layout, column_idx,
                               local_open, local_open_set, local_high, local_low, local_high_low_set,
                               local_close, local_close_set);
         if (!local_close_set) continue; // nothing valid in this sub-range
@@ -1019,9 +1023,10 @@ void XStore::PercentileAggregate(unsigned long long int start_epoch_t, unsigned 
 
     CollectPartial final_state = WalkYearSpanParallel<CollectPartial>(db_base_path_str, cfg_struct, start_epoch_t, end_epoch_t,
         CollectPartial{},
-        [&](CollectPartial &partial, const char *rows_base, unsigned long long rows_to_process,
+        [&](CollectPartial &partial, xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process,
             unsigned short /*year*/, unsigned long long /*first_row_index*/) {
-            ProcessFileRangeCollectValues(rows_base, rows_to_process, *layout, column_idx, partial.values);
+            const xstore::frozen::CellBytes want = xstore::frozen::BytesOfColumn(*layout, column_idx);
+            ProcessFileRangeCollectValues(rows.Rows(0, rows_to_process, &want), rows_to_process, *layout, column_idx, partial.values);
         },
         MergeCollected, ReserveCollected{});
     const std::vector<xstore::ValueSpan> spans = CollectedSpans(final_state);
@@ -1087,9 +1092,10 @@ void XStore::DistinctCountAggregate(unsigned long long int start_epoch_t, unsign
 
     CollectPartial final_state = WalkYearSpanParallel<CollectPartial>(db_base_path_str, cfg_struct, start_epoch_t, end_epoch_t,
         CollectPartial{},
-        [&](CollectPartial &partial, const char *rows_base, unsigned long long rows_to_process,
+        [&](CollectPartial &partial, xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process,
             unsigned short /*year*/, unsigned long long /*first_row_index*/) {
-            ProcessFileRangeCollectValues(rows_base, rows_to_process, *layout, column_idx, partial.values);
+            const xstore::frozen::CellBytes want = xstore::frozen::BytesOfColumn(*layout, column_idx);
+            ProcessFileRangeCollectValues(rows.Rows(0, rows_to_process, &want), rows_to_process, *layout, column_idx, partial.values);
         },
         MergeCollected, ReserveCollected{});
     const std::vector<xstore::ValueSpan> spans = CollectedSpans(final_state);
@@ -1137,9 +1143,10 @@ void XStore::TopKAggregate(unsigned long long int start_epoch_t, unsigned long l
 
     CollectPartial final_state = WalkYearSpanParallel<CollectPartial>(db_base_path_str, cfg_struct, start_epoch_t, end_epoch_t,
         CollectPartial{},
-        [&](CollectPartial &partial, const char *rows_base, unsigned long long rows_to_process,
+        [&](CollectPartial &partial, xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process,
             unsigned short /*year*/, unsigned long long /*first_row_index*/) {
-            ProcessFileRangeCollectValues(rows_base, rows_to_process, *layout, column_idx, partial.values);
+            const xstore::frozen::CellBytes want = xstore::frozen::BytesOfColumn(*layout, column_idx);
+            ProcessFileRangeCollectValues(rows.Rows(0, rows_to_process, &want), rows_to_process, *layout, column_idx, partial.values);
         },
         MergeCollected, ReserveCollected{});
     const std::vector<xstore::ValueSpan> spans = CollectedSpans(final_state);

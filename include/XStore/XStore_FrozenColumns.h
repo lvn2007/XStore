@@ -55,6 +55,9 @@ struct ColumnLayout {
 
 [[nodiscard]] ColumnLayout ColumnsOf(const layout::RowLayout &rows);
 
+// Where `column`'s cell is in a slot: its typed cell, or its dynamic type byte and value.
+[[nodiscard]] CellBytes BytesOfColumn(const layout::RowLayout &rows, uint32_t column);
+
 inline constexpr uint32_t COLUMNS_MAX_ROWS = 65535;
 
 // Appends the column payload of row_count slots of row_length bytes to out. False: the layout does not fit the slot, row_count is 0 or above
@@ -64,7 +67,8 @@ inline constexpr uint32_t COLUMNS_MAX_ROWS = 65535;
 
 // Writes row_count * row_length bytes to rows. kCorrupt: an inconsistent payload. Never reads outside the payload or writes outside rows.
 // Allocation failures throw std::bad_alloc (DecodeBlock turns them into kNoMemory).
-[[nodiscard]] DecodeStatus DecodeColumns(const char *payload, size_t size, uint32_t row_count, uint32_t row_length, char *rows);
+[[nodiscard]] DecodeStatus DecodeColumns(const char *payload, size_t size, uint32_t row_count, uint32_t row_length, char *rows,
+                                         const CellBytes *want = nullptr);
 
 }  // namespace xstore::frozen
 

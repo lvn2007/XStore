@@ -270,6 +270,45 @@ TEST(FrozenColumnsTest, ArbitraryBytesRoundTrip) {
     BlockRoundTrip(raw, 300, ColumnsOf(layout));
 }
 
+// Every column of every row reads the same from a one-column decode as from the rows that were encoded; other cells are not written. The text of a
+// string kept in the row's tail is not promised: a wider row's cells share those bytes, and their streams are skipped.
+TEST(FrozenColumnsTest, DecodingOneColumnGivesThatColumnAndTheRowHeader) {
+    const RowLayout layout = MakeLayout(EVERY_CLASS, 256);
+    const ColumnLayout cells = ColumnsOf(layout);
+    const size_t length = layout.RowLength(), dynamic = 3;
+    const uint32_t rows = 400;
+    for (const Holes holes : {Holes::kNone, Holes::kSome, Holes::kLeading}) {
+        const std::string raw = Block(layout, rows, dynamic, holes);
+        std::string image;
+        ASSERT_TRUE(EncodeBlock(Method::kColumns, raw.data(), static_cast<uint32_t>(raw.size()), rows, 4, &cells, image));
+        for (uint32_t column = 0; column < layout.TypedColumns() + dynamic + 1; ++column) {
+            const CellBytes want = BytesOfColumn(layout, column);
+            std::string back(raw.size(), '\x7f');
+            ASSERT_EQ(DecodeBlock(image.data(), image.size(), static_cast<uint32_t>(raw.size()), rows, back.data(), nullptr, &want), DecodeStatus::kOk);
+            for (size_t r = 0; r < rows; ++r) {
+                const char *a = raw.data() + r * length, *b = back.data() + r * length;
+                ASSERT_EQ(std::memcmp(b, a, RowLayout::HEADER_BYTES), 0) << "column " << column << " row " << r;
+                xstore::layout::Cell expected, got;
+                const bool present = layout.Load(a, column, &expected);
+                ASSERT_EQ(layout.Load(b, column, &got), present) << "column " << column << " row " << r;
+                if (!present) continue;
+                ASSERT_EQ(got.kind, expected.kind) << "column " << column << " row " << r;
+                ASSERT_EQ(got.raw, expected.raw) << "column " << column << " row " << r;
+                const bool inline_text = column < layout.TypedColumns() && layout.Typed()[column].cls == xstore::layout::Cls::kInline;
+                if ((expected.kind == Kind::kString || expected.kind == Kind::kBytes) && !inline_text) {
+                    ASSERT_EQ(got.text.size(), expected.text.size()) << "column " << column << " row " << r;
+                } else {
+                    ASSERT_EQ(got.text, expected.text) << "column " << column << " row " << r;
+                }
+            }
+            if (column == 0 && holes == Holes::kNone) {
+                const CellBytes other = BytesOfColumn(layout, 1);
+                EXPECT_EQ(back.substr(other.offset, other.width), std::string(other.width, '\x7f')) << "column 1 was not asked for";
+            }
+        }
+    }
+}
+
 TEST(FrozenColumnsTest, TheColumnMethodRefusesWhatItCannotHold) {
     const RowLayout layout = MakeLayout({}, 16);
     const ColumnLayout columns = ColumnsOf(layout);

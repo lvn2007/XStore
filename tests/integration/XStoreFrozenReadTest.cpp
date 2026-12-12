@@ -374,4 +374,22 @@ INSTANTIATE_TEST_SUITE_P(Methods, FrozenMethodTest,
                              return std::string(xstore::frozen::MethodName(std::get<0>(info.param))) + (std::get<1>(info.param) ? "Typed" : "Dynamic");
                          });
 
+
+class FrozenColumnDecodeTest : public xstore_frozen_test::XStoreFrozenFixture, public ::testing::WithParamInterface<bool> {
+protected:
+    bool Typed() const override { return GetParam(); }
+};
+
+// Single-column aggregates decode only their column: with everything else in the decoded copy poisoned, every answer still equals the raw one.
+TEST_P(FrozenColumnDecodeTest, AggregatesDecodeOnlyTheirColumnAndAnswerAsOnRawData) {
+    xstore::frozen::SetOfferedMethodsForTests(xstore::frozen::MethodBit(xstore::frozen::Method::kColumns));
+    FreezeFrozenDb();
+    const uint64_t before = xstore::frozen::PartialBlockDecodesForTests();
+    xstore::scanlock::SetPoisonUnrequestedRowsForTests(true);
+    ExpectAllProbesEqual();
+    xstore::scanlock::SetPoisonUnrequestedRowsForTests(false);
+    EXPECT_GT(xstore::frozen::PartialBlockDecodesForTests(), before);
+}
+
+INSTANTIATE_TEST_SUITE_P(UntypedAndTyped, FrozenColumnDecodeTest, ::testing::Bool());
 }  // namespace

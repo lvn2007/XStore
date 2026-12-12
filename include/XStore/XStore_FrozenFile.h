@@ -150,8 +150,14 @@ struct RecoveryResult {
 [[nodiscard]] const char *MaterializeRows(const FreezeMap &map, const char *mapped_base, uint64_t first_row, uint64_t rows, std::vector<char> &out);
 
 // MaterializeRows into a caller's buffer: the rows land at `dst` (room for rows * row_length bytes), nothing else is written. Returns dst. The scan
-// handle (XStore_ScanLock.h) decodes one requested range at its own offset of the scan's buffer with it.
-const char *MaterializeRowsInto(const FreezeMap &map, const char *mapped_base, uint64_t first_row, uint64_t rows, char *dst);
+// handle (XStore_ScanLock.h) decodes one requested range at its own offset of the scan's buffer with it. With `want`, a columns block decodes only
+// those bytes of each row, and the row header (see DecodeBlock): the rest of each row is undefined. poison_scratch (tests): a block cut by the range's
+// ends is decoded into a buffer filled with 0xA5 first, so that what was not decoded is garbage there too.
+const char *MaterializeRowsInto(const FreezeMap &map, const char *mapped_base, uint64_t first_row, uint64_t rows, char *dst,
+                                const CellBytes *want = nullptr, bool poison_scratch = false);
+
+// Frozen blocks decoded with a `want` since the process started. Tests only.
+[[nodiscard]] uint64_t PartialBlockDecodesForTests();
 
 // Frozen blocks a MaterializeRows / MaterializeRowsInto call has tried to decode since the process started (a damaged one counts). Tests only.
 [[nodiscard]] uint64_t MaterializedBlocksForTests();

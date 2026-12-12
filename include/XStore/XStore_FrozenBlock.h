@@ -58,14 +58,23 @@ static_assert(std::is_trivially_copyable_v<BlockHeader>);
 
 enum class DecodeStatus { kOk, kNotFrozen, kCorrupt, kNoMemory };
 
+// The bytes of a row slot a reader needs besides the row header.
+struct CellBytes {
+    uint32_t offset = 0;
+    uint32_t width = 0;
+};
+
 // kNotFrozen: the bytes do not start with the magic (a raw slot or a hole). kCorrupt: anything else wrong with the image (version, codec, flags,
 // lengths, row count, CRC, payload). kNoMemory: memory for decoding could not be allocated: the image may be intact, and a later call tries again; readers must
 // report it as a failure, never as absent rows.
 // The callers pass the block's geometry (its byte length and row count), never values read from the image: the shuffle and columns decoders derive the
 // slot length from the header's row count, so a count that differs from the block's would decode to permuted rows.
 // On kOk raw_out holds expected_raw_length bytes; the block's sequence is stored in *sequence_out when given.
+// With `want`, a columns image decodes the rest stream and only the column streams that hold those bytes (or byte 0); the other cells of raw_out
+// keep what they held. The other methods decode everything. So a `want` reader reads numbers (and inline strings) only: the text of a string or bytes
+// value in the row's tail can lie in bytes another column's stream holds (a wider row's cells), and is then not decoded.
 [[nodiscard]] DecodeStatus DecodeBlock(const char *image, size_t image_size, uint32_t expected_raw_length, uint32_t expected_row_count, char *raw_out,
-                                       uint64_t *sequence_out = nullptr);
+                                       uint64_t *sequence_out = nullptr, const CellBytes *want = nullptr);
 
 // Tests: every DecodeBlock returns kNoMemory while set.
 void SetDecoderAllocationFailsForTests(bool fails);

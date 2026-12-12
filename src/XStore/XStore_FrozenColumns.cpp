@@ -506,6 +506,15 @@ ColumnLayout ColumnsOf(const layout::RowLayout &rows) {
     return out;
 }
 
+CellBytes BytesOfColumn(const layout::RowLayout &rows, uint32_t column) {
+    if (column < rows.TypedColumns()) {
+        const layout::TypedColumn &t = rows.Typed()[column];
+        return {t.offset, t.width};
+    }
+    const size_t cell = layout::RowLayout::DYNAMIC_CELL_BYTES;
+    return {static_cast<uint32_t>(rows.DynamicStart() + cell * (column - rows.TypedColumns())), static_cast<uint32_t>(cell)};
+}
+
 bool EncodeColumns(const char *rows, uint32_t row_count, uint32_t row_length, const ColumnLayout &cells, std::string &out, ColumnHints *hints) {
     if (row_count == 0 || row_count > COLUMNS_MAX_ROWS || row_length == 0 || row_length > UINT16_MAX) return false;
     const size_t length = row_length;
@@ -613,7 +622,7 @@ bool EncodeColumns(const char *rows, uint32_t row_count, uint32_t row_length, co
     return true;
 }
 
-DecodeStatus DecodeColumns(const char *payload, size_t size, uint32_t row_count, uint32_t row_length, char *rows) {
+DecodeStatus DecodeColumns(const char *payload, size_t size, uint32_t row_count, uint32_t row_length, char *rows, const CellBytes *want) {
     if (row_count == 0 || row_count > COLUMNS_MAX_ROWS || row_length == 0) return DecodeStatus::kCorrupt;
     const size_t length = row_length;
     Reader reader{payload, size};
@@ -648,7 +657,9 @@ DecodeStatus DecodeColumns(const char *payload, size_t size, uint32_t row_count,
     for (size_t i = 0; i < streams.size(); ++i) {
         const Stream &s = streams[i];
         const auto [encoding, bytes] = entries[i];
-        if (!columns::DecodeCells(static_cast<Encoding>(encoding), std::string_view(data, bytes), s.width, rows + s.offset, length, row_count)) {
+        // Byte 0 always: a layout may hold a cell there, and it is the row marker. Skipped streams are covered by the image CRC.
+        const bool needed = want == nullptr || s.offset == 0 || (s.offset < size_t{want->offset} + want->width && want->offset < s.offset + s.width);
+        if (needed && !columns::DecodeCells(static_cast<Encoding>(encoding), std::string_view(data, bytes), s.width, rows + s.offset, length, row_count)) {
             return DecodeStatus::kCorrupt;
         }
         data += bytes;

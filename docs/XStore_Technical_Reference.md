@@ -887,6 +887,20 @@ These apply to every server, whether or not a block was ever frozen:
 
 Database-name validation (empty, `.`, `..`, `/` or NUL, `WAL` refused) is not part of this change: it came with e4287c15.
 
+#### Single-column decode for aggregates
+
+Single-column aggregates (min, max, sum, average, variance, exists, OHLC, percentile, distinct count, top-k) ask a `columns` block for their column only: the codec decodes the rest stream (row header, presence bitmap) and the one column stream, and the image CRC still covers the whole block. Rows decoded this way give only that column's number: the other columns, and string or bytes text kept in a row's tail, are not readable. `zstd` and `shuffle` blocks, row queries and thaw decode whole rows. The scan's decode buffer is not zero-filled.
+
+Measured 2026-12-11 on the frozen market copy (15.7M rows, 8 clients, 16 server threads), before = de475532, after = this change, arms interleaved on the same data, 3 rounds, median. Warm = from memory; cold = server stopped and XStore's files evicted. All runs `failed 0`, no warnings.
+
+| Workload | Warm p50 ms | Warm CPU ms/query | Cold p50 ms |
+|---|---|---|---|
+| 1-hour SUM | 10.3 -> 2.2 | 4.0 -> 2.0 | 15.2 -> 8.0 |
+| 1-hour percentile | 18.3 -> 4.9 | 6.2 -> 2.5 | 23.0 -> 12.0 |
+| Day SUM | 15.5 -> 3.3 | 8.8 -> 7.4 | 25.8 -> 19.1 |
+
+1-hour MIN, MAX and AVG move like SUM (warm p50 11.2 / 12.5 / 10.4 -> 2.1 / 2.6 / 2.3). The sums of columns 0 and 127 over the whole database match the reference (column 0 differs in the last float digit, column 127 is exact). Day SUM's CPU falls less: before this change 40 % of its CPU was ZeroMQ messaging, which this change does not touch (profile, `.superpowers/sdd/2026-12-11-column-decode/RESULT.md`; not re-profiled after).
+
 ## 5. Concurrency Control
 
 ### 5.1 In-process byte-range locking — `FileRangeLock` / `FileLockRegistry`

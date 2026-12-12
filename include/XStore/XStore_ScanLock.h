@@ -82,7 +82,7 @@ inline uint64_t AdvisedBytesForTests() { return detail::AdvisedBytes().load(std:
 // Tests: every chunk's rows are all requested before the body runs, as a scan did before the lazy handle. The reference side of the lazy-against-eager tests.
 inline void SetEagerRowsForTests(bool on) { detail::EagerRows().store(on, std::memory_order_relaxed); }
 // Tests: before the first request of a chunk that needs a decoded copy, the copy's buffer is filled with 0xA5, so a kernel that reads rows it did not
-// ask for reads garbage (otherwise zeros, or the previous chunk's rows: a silently wrong answer, which ASan does not see).
+// ask for reads garbage (otherwise whatever was in memory, or the previous chunk's rows: a silently wrong answer, which ASan does not see).
 inline void SetPoisonUnrequestedRowsForTests(bool on) { detail::PoisonRows().store(on, std::memory_order_relaxed); }
 
 inline Config Get() {
@@ -187,18 +187,35 @@ void ForEachAdviseRange(const frozen::FreezeMap *map, uint64_t offset, uint64_t 
     if (raw_begin < end) advise(raw_begin, end - raw_begin);
 }
 
+// The copy a scan decodes frozen rows into. Not zero-filled: only the rows a kernel asked for are readable (see ChunkRows), and zeroing 4 MiB per
+// scan was 10-17 % of a frozen aggregate's CPU. Reserve may move the bytes: it is called before any pointer into them is handed out for a chunk.
+class DecodeBuffer {
+public:
+    [[nodiscard]] char *Reserve(size_t bytes) {
+        if (size_ < bytes) {
+            data_ = std::make_unique_for_overwrite<char[]>(bytes);
+            size_ = bytes;
+        }
+        return data_.get();
+    }
+
+private:
+    std::unique_ptr<char[]> data_;
+    size_t size_ = 0;
+};
+
 // The rows of one scan chunk [offset, offset + rows * row_length) of the year file mapped at `mapped_base`, built and used only inside the chunk's READ
 // lock. Rows(first, count) (counted from the chunk's first row) advises that range and returns a pointer to its rows, valid until the body returns: a
 // pointer into the mapping, or, when a frozen block (or a failed file) lies in the range, a decoded copy at the range's own offset of `decoded`, the
 // scan's buffer. The buffer is sized for the whole chunk at the chunk's first copy, so a pointer handed out earlier stays valid. A kernel that prunes by
 // the zone map asks only for the blocks it scans; a block it never asks for is neither advised nor decoded. Rows not asked for are NOT readable in a
-// decoded chunk (zeros or the previous chunk's rows): see SetPoisonUnrequestedRowsForTests.
+// decoded chunk (whatever was in memory, or the previous chunk's rows): see SetPoisonUnrequestedRowsForTests.
 // The layout refusal (F6) is made here, at the chunk, whether or not the body asks for rows: a scan that cannot read its rows throws.
 // The year row of a decoded range comes from the byte offset itself (M2), never from the caller's first_row_in_year, so the two cannot disagree.
 // ponytail: a repeated request decodes again (into the same bytes); no kernel asks twice. Add a decoded-bit per zone-map block if one ever does.
 class ChunkRows {
 public:
-    ChunkRows(const std::string &file_path, void *mapped_base, uint64_t offset, uint64_t rows, uint16_t row_length, std::vector<char> &decoded)
+    ChunkRows(const std::string &file_path, void *mapped_base, uint64_t offset, uint64_t rows, uint16_t row_length, DecodeBuffer &decoded)
         : mapped_(static_cast<char *>(mapped_base)), offset_(offset), rows_(rows), row_length_(row_length), decoded_(decoded),
           map_(frozen::MapFor(file_path)) {
         if (map_ && (map_->failed() || map_->FrozenCount() != 0) && !frozen::LayoutMatches(*map_, row_length)) {   // logs the full path; what() has the name only
@@ -217,20 +234,22 @@ public:
         return map_->failed() || map_->AnyFrozenInRows(year_row, year_row + count);
     }
 
-    [[nodiscard]] const char *Rows(uint64_t first, uint64_t count) {
+    // With `want`, only those bytes of each row and the row header are readable: numbers and inline strings, not a string kept in the row's tail.
+    [[nodiscard]] const char *Rows(uint64_t first, uint64_t count, const frozen::CellBytes *want = nullptr) {
         const uint64_t byte_offset = offset_ + first * row_length_;
         if (count == 0) return mapped_ + byte_offset;
         ForEachAdviseRange(map_.get(), byte_offset, count * row_length_, row_length_, PageSize(),
                            [&](uint64_t begin, uint64_t length) { Advise(begin, length); });
         if (!AnyFrozen(first, count)) return mapped_ + byte_offset;
         const size_t chunk_bytes = static_cast<size_t>(rows_ * row_length_);
-        if (decoded_.size() < chunk_bytes) decoded_.resize(chunk_bytes);   // before any pointer into it is handed out for this chunk
+        char *base = decoded_.Reserve(chunk_bytes);   // before any pointer into it is handed out for this chunk
         if (!copy_started_) {
             copy_started_ = true;
-            if (detail::PoisonRows().load(std::memory_order_relaxed)) std::memset(decoded_.data(), 0xA5, chunk_bytes);
+            if (detail::PoisonRows().load(std::memory_order_relaxed)) std::memset(base, 0xA5, chunk_bytes);
         }
-        char *dst = decoded_.data() + first * row_length_;
-        (void)frozen::MaterializeRowsInto(*map_, mapped_, offset_ / row_length_ + first, count, dst);
+        char *dst = base + first * row_length_;
+        (void)frozen::MaterializeRowsInto(*map_, mapped_, offset_ / row_length_ + first, count, dst, want,
+                                          detail::PoisonRows().load(std::memory_order_relaxed));
         return dst;
     }
 
@@ -254,7 +273,7 @@ private:
     uint64_t offset_;
     uint64_t rows_;
     uint16_t row_length_;
-    std::vector<char> &decoded_;
+    DecodeBuffer &decoded_;
     std::shared_ptr<frozen::FreezeMap> map_;
     bool copy_started_ = false;
 };
@@ -289,7 +308,7 @@ void ScanUnderReadLock(const std::string &file_path, void *mapped_base, unsigned
                        Body &&body, After &&after) {
     // `decoded` belongs to this scan, not to the thread: nothing is kept after the scan, and a body that scans again on this thread cannot overwrite
     // the rows it is reading. It allocates only when a chunk is asked for rows that hold a frozen block.
-    std::vector<char> decoded;
+    DecodeBuffer decoded;
     uint64_t chunk_bytes = Get().chunk_bytes;
     const unsigned long long rows_total = region_length / row_length;
 

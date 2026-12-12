@@ -434,6 +434,7 @@ bool Commit(FreezeMap &map, Kind kind, uint64_t block, uint32_t image_length, ui
 // F4: every reader of a damaged block lands here: counted, and at most one line a minute for the whole process.
 std::atomic<uint64_t> damaged_block_reads{0};
 std::atomic<uint64_t> materialized_blocks{0};
+std::atomic<uint64_t> partial_blocks{0};
 std::atomic<int64_t> last_damaged_log_ns{0};
 void ReportDamaged(const FreezeMap &map, uint64_t block, const char *why) {
     damaged_block_reads.fetch_add(1, std::memory_order_relaxed);
@@ -509,6 +510,7 @@ bool ReadBlockRaw(int fd, const FreezeMap &map, uint64_t block, std::string &raw
 uint64_t DamagedBlockReads() { return damaged_block_reads.load(std::memory_order_relaxed); }
 
 uint64_t MaterializedBlocksForTests() { return materialized_blocks.load(std::memory_order_relaxed); }
+uint64_t PartialBlockDecodesForTests() { return partial_blocks.load(std::memory_order_relaxed); }
 
 uint64_t NextBlockWithData(int fd, const FreezeMap &map, uint64_t block) {
     if (block >= map.block_count()) return map.block_count();
@@ -815,7 +817,8 @@ const char *MaterializeRows(const FreezeMap &map, const char *mapped_base, uint6
     return MaterializeRowsInto(map, mapped_base, first_row, rows, out.data());
 }
 
-const char *MaterializeRowsInto(const FreezeMap &map, const char *mapped_base, uint64_t first_row, uint64_t rows, char *dst_base) {
+const char *MaterializeRowsInto(const FreezeMap &map, const char *mapped_base, uint64_t first_row, uint64_t rows, char *dst_base,
+                                const CellBytes *want, bool poison_scratch) {
     const Geometry &g = map.geometry();
     const size_t row_length = g.row_length;
     const bool failed = map.failed();
@@ -833,14 +836,18 @@ const char *MaterializeRowsInto(const FreezeMap &map, const char *mapped_base, u
             const size_t bytes = static_cast<size_t>((stop - cursor) * row_length);
             const uint64_t image_length = map.FrozenLength(block);
             const bool whole = cursor == first && stop == block_stop;
-            if (!whole) block_raw.resize(static_cast<size_t>(g.ByteLength(block)));
+            if (!whole) {
+                block_raw.resize(static_cast<size_t>(g.ByteLength(block)));
+                if (poison_scratch) std::memset(block_raw.data(), 0xA5, block_raw.size());
+            }
             char *target = whole ? dst : block_raw.data();
             // F1: the length came from disk; a bad one would read past the block.
             const bool length_ok = image_length >= BLOCK_HEADER_BYTES && image_length <= g.ByteLength(block);
             materialized_blocks.fetch_add(1, std::memory_order_relaxed);
+            if (want != nullptr) partial_blocks.fetch_add(1, std::memory_order_relaxed);
             const DecodeStatus status = !length_ok ? DecodeStatus::kCorrupt
                                                    : DecodeBlock(mapped_base + g.ByteOffset(block), static_cast<size_t>(image_length),
-                                                                 static_cast<uint32_t>(g.ByteLength(block)), static_cast<uint32_t>(g.RowCount(block)), target);
+                                                                 static_cast<uint32_t>(g.ByteLength(block)), static_cast<uint32_t>(g.RowCount(block)), target, nullptr, want);
             if (status == DecodeStatus::kNoMemory) throw std::bad_alloc();   // a failure, never absent rows
             if (status != DecodeStatus::kOk) {
                 ReportDamaged(map, block, !length_ok ? "image length out of bounds" : "image corrupt");

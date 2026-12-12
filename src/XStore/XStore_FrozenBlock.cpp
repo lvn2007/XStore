@@ -56,7 +56,7 @@ std::atomic<bool> &DecoderAllocationFails() {
     return fails;
 }
 
-DecodeStatus DecodePayload(const BlockHeader &header, const char *payload, char *raw_out) {
+DecodeStatus DecodePayload(const BlockHeader &header, const char *payload, char *raw_out, const CellBytes *want) {
     switch (static_cast<Method>(header.codec)) {
         case Method::kZstdRows: return detail::Unzstd(payload, header.compressed_length, raw_out, header.raw_length);
         case Method::kShuffle: {
@@ -70,7 +70,7 @@ DecodeStatus DecodePayload(const BlockHeader &header, const char *payload, char 
         }
         case Method::kColumns:
             if (header.row_count == 0 || header.raw_length % header.row_count != 0) return DecodeStatus::kCorrupt;
-            return DecodeColumns(payload, header.compressed_length, header.row_count, header.raw_length / header.row_count, raw_out);
+            return DecodeColumns(payload, header.compressed_length, header.row_count, header.raw_length / header.row_count, raw_out, want);
     }
     return DecodeStatus::kCorrupt;
 }
@@ -177,7 +177,7 @@ bool ImageSavesEnough(size_t image_bytes, uint32_t raw_length, double min_ratio)
 void SetDecoderAllocationFailsForTests(bool fails) { DecoderAllocationFails().store(fails, std::memory_order_relaxed); }
 
 DecodeStatus DecodeBlock(const char *image, size_t image_size, uint32_t expected_raw_length, uint32_t expected_row_count, char *raw_out,
-                         uint64_t *sequence_out) {
+                         uint64_t *sequence_out, const CellBytes *want) {
     if (image_size == 0 || static_cast<uint8_t>(image[0]) != BLOCK_MAGIC) return DecodeStatus::kNotFrozen;
     if (image_size < BLOCK_HEADER_BYTES) return DecodeStatus::kCorrupt;
     BlockHeader header;
@@ -190,7 +190,7 @@ DecodeStatus DecodeBlock(const char *image, size_t image_size, uint32_t expected
     if (ImageCrc(header, payload, header.compressed_length) != header.crc) return DecodeStatus::kCorrupt;
     if (DecoderAllocationFails().load(std::memory_order_relaxed)) return DecodeStatus::kNoMemory;
     try {
-        const DecodeStatus status = DecodePayload(header, payload, raw_out);
+        const DecodeStatus status = DecodePayload(header, payload, raw_out, want);
         if (status == DecodeStatus::kOk && sequence_out != nullptr) *sequence_out = header.sequence;
         return status;
     } catch (const std::bad_alloc &) {
