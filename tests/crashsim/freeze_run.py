@@ -182,9 +182,11 @@ def main():
                     ssh(SERVER, "rm -f %s" % p[state])
         # negative control: the earliest state against every ack of the run must fail, else the check cannot fail
         control = check_state("%s NEGCTL" % VARIANT, replayed[0]["B"], 0, {"redo_freeze": 0, "redo_thaw": 0, "torn": 0})
-        log("SUMMARY variant=%s states=%d failed=%d by_kind=%s redo_freeze=%d redo_thaw=%d torn=%d negative_control=%s" % (
+        # cuts with many unflushed writes: a batch's images on their way to the disk (the C states keep a random half of them)
+        batch_cuts = sum(1 for p in replayed if p.get("window", 0) >= 8)
+        log("SUMMARY variant=%s states=%d failed=%d by_kind=%s redo_freeze=%d redo_thaw=%d torn=%d negative_control=%s batch_cuts=%d" % (
             VARIANT, states, sum(failed.values()), json.dumps(failed), totals["redo_freeze"], totals["redo_thaw"], totals["torn"],
-            "fails-as-it-must" if control else "PASSED-SO-THE-CHECK-IS-BROKEN"))
+            "fails-as-it-must" if control else "PASSED-SO-THE-CHECK-IS-BROKEN", batch_cuts))
     finally:
         stop_server()
         ssh(SERVER, "touch %s/mark.pid.stop" % W)

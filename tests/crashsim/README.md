@@ -40,11 +40,16 @@ durably gone before the journal is cleared (a build that removes it afterwards m
 A sixth, `first`, does the same for a freeze: the first block of a call removes the `.frz` the call before it wrote back.
 A seventh, `latequiet`, cuts the quiet time after the write that follows a freeze. A `Freeze` or thaw call ends by writing the `.frz` back, whose
 flushes also make an unflushed journal clear durable; only here does a build without the journal-clear flush lose data.
+The summary's `batch_cuts` counts the cuts with 8 or more writes in flight, which is where a batch's images are on their way to the disk (need at least 3).
 Same prerequisites and `XS_SSH` as `logw_run.py`; it cannot overlap a `logw_run.py` or `fault_run.py` run.
 
 To check that the test can fail at all, run it on server builds with one flush removed from `XStore_FrozenFile.cpp` (journal write,
 frozen data, journal clear); never commit those. A mutant that loses nothing means this test cannot detect that omission, not that
 the flush is unneeded: ext4 commits its metadata journal on later fsyncs, which can carry the skipped work along.
+
+Measured 2026-12-13 with batches of 16 (`120 15`, 420 states per build): normal build 0 failed (`batch_cuts=17`); without the journal-write flush 126;
+without the data flush 175; without the journal-clear flush 64 (52 in `latequiet`); `.frz` removed after the journal clear 32; journal cleared after
+the first image of a batch 38. The run takes about 62 minutes per build.
 
 Measured 2026-12-05 (`freeze_run.py <out> <variant> 120 15`, 240 states per build): normal build 0 failed; without the data flush 60
 (every cut inside a freeze); without the journal-write flush 100; without the journal-clear flush 56 (acked rows silently older, mostly

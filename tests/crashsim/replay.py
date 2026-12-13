@@ -112,7 +112,7 @@ def main():
             cs.append(c); kept.append("%d/%d" % (len(keep), len(window)))
         a = copy(b, "A%d.img" % k)
         apply_to(a, applied, idx)
-        print(json.dumps({"k": k, "mark_ms": ms, "entry": idx, "A": a, "B": b, "C0": cs[0], "C1": cs[1], "kept": kept,
+        print(json.dumps({"k": k, "mark_ms": ms, "entry": idx, "A": a, "B": b, "C0": cs[0], "C1": cs[1], "kept": kept, "window": len(window),
                           "writes_a": writes(ents[:idx]), "writes_b": writes(ents[:applied])}), flush=True)
     os.remove(work)
 main()
