@@ -34,7 +34,8 @@ protected:
     std::string CfgFile() const { return BasePath("FROZENDB") + "/FROZENDB.CFG"; }
     std::string YearFileOf(const char *db, unsigned year) const { return BasePath(db) + "/" + std::to_string(year) + ".XSTORE"; }
 
-    // "Crash" a freeze after its journal record is durable, before the data file is touched: the first block that is not frozen yet.
+    // "Crash" a freeze after its journal record is durable, before the data file is touched: the record holds every unfrozen block of the first batch
+    // that has one.
     void CrashAFreeze() {
         xstore::frozen::SetStepHookForTests([](xstore::frozen::Step step) {
             if (step == xstore::frozen::Step::kJournalWritten) throw std::runtime_error("crash");

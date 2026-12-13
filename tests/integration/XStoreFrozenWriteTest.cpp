@@ -18,6 +18,7 @@
 #include "include/XStore/XStore_WalCheckpoint.h"
 #include "include/XStore/XStore_WalRing.h"
 #include "XStoreFrozenTestSupport.h"
+#include "include/XStore/XStore_Tunables.h"
 
 using namespace xstore_frozen_test;
 
@@ -525,6 +526,20 @@ TEST_F(XStoreFrozenWriteTest, AWriterRunningDuringAFailStopCannotHaveItsRecordRe
     CrashAndRestartStore();
     ExpectJournalRedone();
     EXPECT_EQ(FirstColumn(45000), -1.0) << "applied or replayed, never dropped";
+}
+
+TEST_F(XStoreFrozenWriteTest, AFreezeCallNeverChangesMoreThanMaxBlocksAndRepeatsFinishTheDatabase) {
+    uint64_t total = 0;
+    for (int call = 0; call < 1000; ++call) {
+        const XStore_Proto::Freeze_REP rep = store->FreezeDatabase("FROZENDB", 0, /*thaw=*/false, 3);
+        ASSERT_NE(rep.status().find("[INFO]"), std::string::npos) << rep.status();
+        ASSERT_LE(rep.blockschanged(), 3u);
+        total += rep.blockschanged();
+        if (rep.blockschanged() < 3) break;
+    }
+    EXPECT_GT(total, XStoreTunables::FREEZE_BATCH_BLOCKS);
+    EXPECT_EQ(xstore::frozen::TotalFrozenBlocks().load(), total);
+    ExpectAllProbesEqual();
 }
 
 }  // namespace

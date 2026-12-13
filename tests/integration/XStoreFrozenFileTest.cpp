@@ -99,6 +99,22 @@ protected:
         SaveAfterRun(target);
         return result;
     }
+    std::vector<FreezeItem> FreezeBatch(std::initializer_list<uint64_t> blocks) const {
+        ColumnLayout columns;
+        for (uint16_t at = 8; at + 8 <= map->geometry().row_length; at += 8) columns.typed.push_back({at, 8, false});
+        Options options;
+        options.methods = methods;
+        if (methods == MethodBit(Method::kColumns)) options.columns = &columns;
+        std::vector<FreezeItem> items;
+        for (const uint64_t block : blocks) items.push_back({.block = block});
+        xstore::frozen::FreezeBlocks(fd, *map, items, options);
+        return items;
+    }
+    static void ExpectResults(const std::vector<FreezeItem> &items, std::initializer_list<FreezeResult> want) {
+        std::vector<FreezeResult> got;
+        for (const FreezeItem &item : items) got.push_back(item.result);
+        EXPECT_EQ(got, std::vector<FreezeResult>(want));
+    }
     // A brand-new file, map and scratch directory (the crash tests run several scenarios in one test body). The old ScratchDir must be gone BEFORE
     // the new one is made: its destructor restores the working directory it saw at construction.
     void FreshFile() {
@@ -846,25 +862,160 @@ TEST_F(FrozenFileTest, AJournalThatCannotBeReadAtStartIsKeptAndFailsTheFile) {
 
 // ---- records that must never be applied (F1, C1, I2) ----
 
-// The journal header as written by XStore_FrozenFile.cpp (48 bytes, CRC over the header with crc = 0, then the payload).
+// The journal as written by XStore_FrozenFile.cpp: a 40-byte header, `count` 24-byte entries, then each block's bytes. The CRC covers the header
+// (crc = 0), the entries and the bytes.
 struct TestJournalHeader {
-    uint32_t magic, kind;
-    uint64_t block, sequence, length, total_rows;
-    uint32_t row_length, crc;
+    uint32_t magic, kind, count, row_length;
+    uint64_t total_rows, length;
+    uint32_t crc, reserved;
 };
-static_assert(sizeof(TestJournalHeader) == 48);
+static_assert(sizeof(TestJournalHeader) == 40);
+struct TestJournalEntry {
+    uint64_t block, sequence, length;
+};
+static_assert(sizeof(TestJournalEntry) == 24);
 
-// A record with a valid checksum, written in place of the journal.
-void WriteJournal(const std::string &file, TestJournalHeader h, const std::string &payload) {
-    h.length = payload.size();
+// Writes `journal` (header first) with its CRC computed again.
+void WriteSealed(const std::string &file, std::string journal) {
+    TestJournalHeader h;
+    std::memcpy(&h, journal.data(), sizeof h);
     h.crc = 0;
+    std::memcpy(journal.data(), &h, sizeof h);
     uint32_t crc = Crc32cInit();
-    crc = Crc32cUpdate(crc, &h, sizeof h);
-    crc = Crc32cUpdate(crc, payload.data(), payload.size());
+    crc = Crc32cUpdate(crc, journal.data(), journal.size());
     h.crc = Crc32cFinal(crc);
-    std::ofstream out(file, std::ios::binary | std::ios::trunc);
-    out.write(reinterpret_cast<const char *>(&h), sizeof h);
-    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    std::memcpy(journal.data(), &h, sizeof h);
+    std::ofstream(file, std::ios::binary | std::ios::trunc).write(journal.data(), static_cast<std::streamsize>(journal.size()));
+}
+
+// A one-block record with a valid checksum, written in place of the journal.
+void WriteJournal(const std::string &file, TestJournalHeader h, uint64_t block, uint64_t sequence, const std::string &payload) {
+    const TestJournalEntry entry{block, sequence, payload.size()};
+    h.count = 1;
+    h.length = sizeof entry + payload.size();
+    std::string journal(reinterpret_cast<const char *>(&h), sizeof h);
+    journal.append(reinterpret_cast<const char *>(&entry), sizeof entry);
+    journal += payload;
+    WriteSealed(file, std::move(journal));
+}
+
+TEST_F(FrozenFileTest, ABatchFreezesEveryBlockUnderOneJournalRecord) {
+    int records = 0;
+    SetStepHookForTests([&](Step step) { records += step == Step::kJournalWritten; });
+    ExpectResults(FreezeBatch({0, 1, 2}), {FreezeResult::kFrozen, FreezeResult::kFrozen, FreezeResult::kFrozen});
+    SetStepHookForTests({});
+    EXPECT_EQ(records, 1);
+    EXPECT_TRUE(JournalBytes().empty());
+    EXPECT_EQ(ReadAllRaw(), snapshot);
+}
+
+TEST_F(FrozenFileTest, ABatchCrashedAtAnyStepIsRecoveredToTheSameRows) {
+    struct Crash { Step step; int occurrence; bool frozen; };
+    for (const Crash crash : {Crash{Step::kPrepared, 1, false}, Crash{Step::kJournalWritten, 1, true}, Crash{Step::kDataWritten, 1, true},
+                              Crash{Step::kDataWritten, 2, true}, Crash{Step::kHolePunched, 3, true}, Crash{Step::kDataSynced, 1, true},
+                              Crash{Step::kMapSaved, 1, true}}) {
+        SCOPED_TRACE("step " + std::to_string(static_cast<int>(crash.step)) + " occurrence " + std::to_string(crash.occurrence));
+        FreshFile();
+        int seen = 0;
+        SetStepHookForTests([&](Step step) { if (step == crash.step && ++seen == crash.occurrence) throw CrashInjected{}; });
+        EXPECT_THROW((void)FreezeBatch({0, 1, 2}), CrashInjected);
+        SetStepHookForTests({});
+        Restart();
+        EXPECT_EQ(ReadAllRaw(), snapshot);
+        for (const uint64_t block : {0u, 1u, 2u}) EXPECT_EQ(map->IsFrozen(block), crash.frozen) << "block " << block;
+    }
+}
+
+TEST_F(FrozenFileTest, ABlockWrittenBetweenPrepareAndCommitIsCompressedAgain) {
+    std::string expected;
+    SetStepHookForTests([&](Step step) {
+        if (step != Step::kPrepared) return;
+        WriteLiveRow(fd, ROW_LENGTH, Geometry::For(ROW_LENGTH).FirstRow(1) + 3);
+        expected = ReadAll();
+    });
+    ExpectResults(FreezeBatch({0, 1}), {FreezeResult::kFrozen, FreezeResult::kFrozen});
+    SetStepHookForTests({});
+    ASSERT_NE(expected, snapshot);
+    EXPECT_EQ(ReadAllRaw(), expected);
+}
+
+// Nothing serializes two Freeze calls: the other one's image must never be compressed as rows.
+TEST_F(FrozenFileTest, ABlockAnotherCallFrozeBetweenPrepareAndCommitIsLeftAlone) {
+    bool done = false;
+    SetStepHookForTests([&](Step step) {
+        if (step != Step::kPrepared || done) return;
+        done = true;
+        EXPECT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
+    });
+    ExpectResults(FreezeBatch({0, 1, 2}), {FreezeResult::kFrozen, FreezeResult::kAlreadyFrozen, FreezeResult::kFrozen});
+    SetStepHookForTests({});
+    EXPECT_EQ(ReadAllRaw(), snapshot);
+}
+
+TEST_F(FrozenFileTest, AFailedImageWriteUndoesThatBlockAndFreezesTheOthers) {
+    int punches = 0;
+    SetFaultHookForTests([&](FaultPoint point) { return point == FaultPoint::kPunch && ++punches == 2; });
+    ExpectResults(FreezeBatch({0, 1, 2}), {FreezeResult::kFrozen, FreezeResult::kError, FreezeResult::kFrozen});
+    SetFaultHookForTests({});
+    EXPECT_FALSE(map->failed());
+    EXPECT_FALSE(map->IsFrozen(1));
+    EXPECT_TRUE(JournalBytes().empty());
+    EXPECT_EQ(ReadAllRaw(), snapshot);
+}
+
+TEST_F(FrozenFileTest, AFailedUndoInABatchFailsTheFileAndARestartFreezesTheWholeBatch) {
+    int punches = 0;
+    SetFaultHookForTests([&](FaultPoint point) {
+        if (point == FaultPoint::kRestoreWrite) return true;
+        return point == FaultPoint::kPunch && ++punches == 2;
+    });
+    ExpectResults(FreezeBatch({0, 1, 2}), {FreezeResult::kError, FreezeResult::kError, FreezeResult::kError});
+    SetFaultHookForTests({});
+    EXPECT_TRUE(map->IsFrozen(0));
+    EXPECT_TRUE(map->IsFrozen(1));
+    EXPECT_FALSE(map->IsFrozen(2)) << "never touched";
+    ExpectFailStopped();
+    Restart();
+    for (const uint64_t block : {0u, 1u, 2u}) EXPECT_TRUE(map->IsFrozen(block)) << "block " << block;
+    EXPECT_EQ(ReadAllRaw(), snapshot);
+}
+
+TEST_F(FrozenFileTest, AFailedDataSyncFailsTheFileAndARestartFreezesTheWholeBatch) {
+    SetFaultHookForTests([](FaultPoint point) { return point == FaultPoint::kDataSync; });
+    ExpectResults(FreezeBatch({0, 1, 2}), {FreezeResult::kError, FreezeResult::kError, FreezeResult::kError});
+    SetFaultHookForTests({});
+    ExpectFailStopped();
+    Restart();
+    for (const uint64_t block : {0u, 1u, 2u}) EXPECT_TRUE(map->IsFrozen(block)) << "block " << block;
+    EXPECT_EQ(ReadAllRaw(), snapshot);
+}
+
+TEST_F(FrozenFileTest, ABatchRecordWithOneBadImageWritesNothing) {
+    SetStepHookForTests([](Step step) { if (step == Step::kJournalWritten) throw CrashInjected{}; });
+    EXPECT_THROW((void)FreezeBatch({1, 2}), CrashInjected);
+    SetStepHookForTests({});
+    std::string journal = JournalBytes();
+    journal.back() = static_cast<char>(journal.back() ^ 0x40);   // the second image; the record's own CRC is computed again
+    WriteSealed(JournalFile(), journal);
+    const RecoveryResult result = RestartWithoutCheck();
+    EXPECT_FALSE(result.ok);
+    EXPECT_TRUE(map->failed());
+    EXPECT_EQ(ReadAll(), snapshot) << "not even the good first block";
+}
+
+TEST_F(FrozenFileTest, ATornBatchRecordLeavesEveryBlockRaw) {
+    SetStepHookForTests([](Step step) { if (step == Step::kJournalWritten) throw CrashInjected{}; });
+    EXPECT_THROW((void)FreezeBatch({0, 1, 2}), CrashInjected);
+    SetStepHookForTests({});
+    fs::resize_file(JournalFile(), fs::file_size(JournalFile()) / 2);
+    Restart();
+    for (const uint64_t block : {0u, 1u, 2u}) EXPECT_FALSE(map->IsFrozen(block));
+    EXPECT_EQ(ReadAll(), snapshot);
+}
+
+TEST_F(FrozenFileTest, ABatchOfMoreThanTheTunableIsRefused) {
+    std::vector<FreezeItem> items(XStoreTunables::FREEZE_BATCH_BLOCKS + 1);
+    EXPECT_THROW(xstore::frozen::FreezeBlocks(fd, *map, items), std::invalid_argument);
 }
 
 // A frozen block's image with its CRC recomputed after the header was edited.
@@ -887,12 +1038,15 @@ TEST_F(FrozenFileTest, AJournalRecordThatDoesNotBelongToTheFileIsRefusedWithoutT
     EXPECT_THROW((void)FreezeBlock(fd, *map, 1, rows_only), CrashInjected);
     SetStepHookForTests({});
     const std::string good = JournalBytes();
-    ASSERT_GT(good.size(), sizeof(TestJournalHeader) + BLOCK_HEADER_BYTES);
+    ASSERT_GT(good.size(), sizeof(TestJournalHeader) + sizeof(TestJournalEntry) + BLOCK_HEADER_BYTES);
     TestJournalHeader base;
     std::memcpy(&base, good.data(), sizeof base);
+    TestJournalEntry entry;
+    std::memcpy(&entry, good.data() + sizeof base, sizeof entry);
     ASSERT_EQ(base.row_length, ROW_LENGTH);
     ASSERT_EQ(base.total_rows, rows);
-    const std::string image = good.substr(sizeof base);
+    ASSERT_EQ(base.count, 1u);
+    const std::string image = good.substr(sizeof base + sizeof entry);
     const Geometry g = Geometry::For(ROW_LENGTH);
 
     // A real, in-range block that cannot be frozen: the last block of a map one row short of the file (it does not end inside that map). The
@@ -969,10 +1123,9 @@ TEST_F(FrozenFileTest, AJournalRecordThatDoesNotBelongToTheFileIsRefusedWithoutT
     for (const Case &c : cases) {
         TestJournalHeader h = base;
         h.kind = c.kind;
-        h.block = c.block;
         h.total_rows = c.header_rows == 0 ? rows : c.header_rows;
         h.row_length = c.header_row_length;
-        WriteJournal(JournalFile(), h, c.payload);
+        WriteJournal(JournalFile(), h, c.block, entry.sequence, c.payload);
         const std::string journal = JournalBytes();
         const RecoveryResult result = RestartWithoutCheck(c.map_rows, c.map_row_length);
         EXPECT_FALSE(result.ok) << c.name;
@@ -986,9 +1139,9 @@ TEST_F(FrozenFileTest, AJournalRecordThatDoesNotBelongToTheFileIsRefusedWithoutT
 // A header whose length matches a (sparse) 8 GiB file: refused before anything is allocated.
 TEST_F(FrozenFileTest, AHugeJournalLengthIsRefusedBeforeAnythingIsAllocated) {
     TestJournalHeader h{};
-    h.magic = 0x324A5246;
+    h.magic = 0x334A5246;
     h.kind = 1;
-    h.block = 1;
+    h.count = 1;
     h.total_rows = rows;
     h.row_length = ROW_LENGTH;
     h.length = uint64_t{1} << 33;

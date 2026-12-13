@@ -1,7 +1,7 @@
 // The operator command of cold-block compression: freeze (or thaw) every freezable block of a database's year files, or of one year. A Stage 1
-// stand-in for the Stage 2 freezer: it runs on the calling thread and holds each block's WRITE lock for the block's compress and about three flushes
-// (about ten milliseconds on consumer NVMe), so a big database is frozen in several calls with max_blocks. A year's .frz is removed by its first
-// block and written back once, when the call is done with the year.
+// stand-in for the Stage 2 freezer: it runs on the calling thread and compresses up to FREEZE_BATCH_BLOCKS blocks with no lock held, then holds their
+// WRITE lock for one commit of about three flushes, so a big database is frozen in several calls with max_blocks. A year's .frz is removed by its
+// first batch and written back once, when the call is done with the year.
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include <spdlog/spdlog.h>
 
@@ -19,6 +20,7 @@
 #include "include/XStore/XStore_FrozenColumns.h"
 #include "include/XStore/XStore_FrozenFile.h"
 #include "include/XStore/XStore_RowLayout.h"
+#include "include/XStore/XStore_Tunables.h"
 
 namespace {
 
@@ -94,8 +96,8 @@ XStore_Proto::Freeze_REP XStore::FreezeDatabase(std::string_view db_name_view, u
         chooser = memory.by_db[db_name];
     }
     std::string aborted;   // years left alone: being removed or replaced (retired map), failed, or of another row length (plan amendments F3, F4, F5)
-    // A year takes part in the removal handshake while it is set up and during each block (as an indexer pass does): a removal that covers it waits for
-    // the block in progress (so no freeze or thaw has its files pulled away, which would fail-stop it), and no further one starts.
+    // A year takes part in the removal handshake while it is set up and during each batch (as an indexer pass does): a removal that covers it waits for
+    // the batch in progress (so no freeze or thaw has its files pulled away, which would fail-stop it), and no further one starts.
     struct YearHold {
         explicit YearHold(const std::string &year_key) : key(year_key), held(EnterIndexerYear(year_key)) {}
         ~YearHold() {
@@ -107,6 +109,8 @@ XStore_Proto::Freeze_REP XStore::FreezeDatabase(std::string_view db_name_view, u
         const bool held;
     };
     const auto abort_note = [&aborted](uint32_t year) { aborted += fmt::format("{}{}", aborted.empty() ? "" : ", ", year); };
+    std::vector<xstore::frozen::FreezeItem> batch;
+    batch.reserve(XStoreTunables::FREEZE_BATCH_BLOCKS);
     for (const uint32_t year : years) {
         if (max_blocks != 0 && changed >= max_blocks) break;
         const std::string &path = CachedYearFilePath(db_base_path, static_cast<unsigned short>(year));
@@ -154,20 +158,32 @@ XStore_Proto::Freeze_REP XStore::FreezeDatabase(std::string_view db_name_view, u
                     abort_year = map->failed();
                 }
             } else {
-                switch (xstore::frozen::FreezeBlock(*fd_handle, *map, block, options)) {
-                    case xstore::frozen::FreezeResult::kFrozen:
-                        ++changed;
-                        ++by_method[static_cast<size_t>(chooser.frozen_with) - 1];
-                        break;
-                    case xstore::frozen::FreezeResult::kAlreadyFrozen: break;
-                    case xstore::frozen::FreezeResult::kRetired: abort_year = true; break;
-                    case xstore::frozen::FreezeResult::kNotFreezable:
-                    case xstore::frozen::FreezeResult::kNotCompressible: ++skipped; break;
-                    case xstore::frozen::FreezeResult::kError:
-                        ++failed;   // an I/O error (undone), a journal write failure, or a failed file (then the year stops too)
-                        abort_year = map->failed();
-                        break;
+                // The blocks with data among the next FREEZE_BATCH_BLOCKS numbers share one journal record; their commit locks that span only.
+                const uint64_t room = max_blocks == 0 ? XStoreTunables::FREEZE_BATCH_BLOCKS
+                                                      : std::min<uint64_t>(XStoreTunables::FREEZE_BATCH_BLOCKS, max_blocks - changed);
+                const uint64_t end = std::min(map->block_count(), block + XStoreTunables::FREEZE_BATCH_BLOCKS);
+                batch.clear();
+                for (uint64_t next = block; next < end && batch.size() < room; next = xstore::frozen::NextBlockWithData(*fd_handle, *map, next + 1)) {
+                    batch.push_back({.block = next});
                 }
+                xstore::frozen::FreezeBlocks(*fd_handle, *map, batch, options);
+                for (const xstore::frozen::FreezeItem &item : batch) {
+                    switch (item.result) {
+                        case xstore::frozen::FreezeResult::kFrozen:
+                            ++changed;
+                            ++by_method[static_cast<size_t>(item.method) - 1];
+                            break;
+                        case xstore::frozen::FreezeResult::kAlreadyFrozen: break;
+                        case xstore::frozen::FreezeResult::kRetired: abort_year = true; break;
+                        case xstore::frozen::FreezeResult::kNotFreezable:
+                        case xstore::frozen::FreezeResult::kNotCompressible: ++skipped; break;
+                        case xstore::frozen::FreezeResult::kError:
+                            ++failed;   // an I/O error (undone), a journal write failure, or a failed file (then the year stops too)
+                            abort_year = abort_year || map->failed();
+                            break;
+                    }
+                }
+                block = batch.back().block;
             }
         }
         {

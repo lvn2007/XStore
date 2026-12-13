@@ -16,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -34,7 +35,8 @@ namespace xstore::frozen {
 // kMapSaved: the .frz has been durably removed (a freeze and a thaw alike).
 enum class Step { kJournalWritten, kDataWritten, kHolePunched, kDataSynced, kMapSaved,
                   kPoisonStored,       // in a fail-stop: the checkpointer poisoned, the file not yet marked failed
-                  kRemovalUnlinked };  // in RemoveDB / RemoveDBFiles: data files unlinked and dropped from the caches, freeze maps not yet dealt with
+                  kRemovalUnlinked,    // in RemoveDB / RemoveDBFiles: data files unlinked and dropped from the caches, freeze maps not yet dealt with
+                  kPrepared };         // in a freeze: every block of the batch compressed, nothing locked, nothing on disk
 void SetStepHookForTests(std::function<void(Step)> hook);
 void Reached(Step step);   // runs the hook
 // I/O calls a test can make fail (the hook returns true: the call is not made and fails with EIO). kJournalSync covers the journal's fdatasync and
@@ -79,9 +81,20 @@ void SetOfferedMethodsForTests(uint8_t methods);
 // kError also covers a failed file (FreezeMap::failed()) and a failure that was undone or fail-stopped.
 enum class FreezeResult { kFrozen, kAlreadyFrozen, kNotFreezable, kNotCompressible, kError, kRetired };
 
-// Compresses one freeze block in place. Holds the WRITE range lock of the whole block and the file's op mutex throughout (Stage 1; Stage 2's freezer
-// compresses without the lock and checks a write generation instead). kNotCompressible: no offered method reached min_ratio, or the block holds no rows.
+// One block of a batch: `block` in, `result` and (when kFrozen) `method` out.
+struct FreezeItem {
+    uint64_t block = 0;
+    FreezeResult result = FreezeResult::kError;
+    Method method = Method::kZstdRows;
+};
+
+// Freezes blocks of one year file under one journal record: at most FREEZE_BATCH_BLOCKS, ascending (more: std::invalid_argument). Each block is read
+// under its own READ lock and compressed with no lock held. Then one WRITE range lock from the first block to the last and the file's op mutex cover
+// a re-check of every block (compressed again if its rows or sequence changed) and the commit.
+void FreezeBlocks(int fd, FreezeMap &map, std::span<FreezeItem> items, const Options &options = {});
+// One block: FreezeBlocks of one item.
 [[nodiscard]] FreezeResult FreezeBlock(int fd, FreezeMap &map, uint64_t block, const Options &options = {});
+
 // A freeze or thaw removes the .frz rather than rewriting it per block; this writes it back after a run of them (takes the map's op_mutex). A
 // failed save only warns: the next start rebuilds the map from the blocks.
 void SaveAfterRun(FreezeMap &map);
@@ -89,7 +102,7 @@ void SaveAfterRun(FreezeMap &map);
 [[nodiscard]] uint32_t BlocksRememberedForTests(const std::string &db_name);
 // Writes the block's raw rows back (zero pages stay holes). True also when the block was already raw. False: not thawed (a damaged image, an I/O
 // error, a failed file, or a retired map: callers that must tell the last one apart test map.retired() after a false return).
-// FreezeBlock and ThawBlock throw std::bad_alloc only while no whole journal record exists (nothing was changed). Out of memory after that is
+// FreezeBlocks and ThawBlock throw std::bad_alloc only while no whole journal record exists (nothing was changed). Out of memory after that is
 // D1 fail-stop: the file failed and the checkpointer poisoned under the block's lock, then kError / false.
 [[nodiscard]] bool ThawBlock(int fd, FreezeMap &map, uint64_t block);
 
