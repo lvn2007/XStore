@@ -353,6 +353,8 @@ TEST_P(FrozenMethodTest, EveryReadAnswersAsOnRawDataAcrossARestartAndAThawRestor
 
 TEST_P(FrozenMethodTest, AJournalRecordOfThisMethodIsRedoneAtStart) {
     xstore::frozen::SetOfferedMethodsForTests(xstore::frozen::MethodBit(Chosen()));
+    // Nothing left to replay: a row past the checkpoint would be written again after the restart and thaw the redone block.
+    ASSERT_TRUE(walring::Checkpointer::Instance().RunCycle());
     struct Crash {};
     xstore::frozen::SetStepHookForTests([](xstore::frozen::Step step) {
         if (step == xstore::frozen::Step::kJournalWritten) throw Crash{};
