@@ -42,6 +42,7 @@ A seventh, `latequiet`, cuts the quiet time after the write that follows a freez
 flushes also make an unflushed journal clear durable; only here does a build without the journal-clear flush lose data.
 The summary's `batch_cuts` counts the cuts with 8 or more writes in flight, which is where a batch's images are on their way to the disk (need at least 3).
 Same prerequisites and `XS_SSH` as `logw_run.py`; it cannot overlap a `logw_run.py` or `fault_run.py` run.
+`thaw_batch_redo` in the summary counts redone thaws of two or more blocks: a run that shows 0 did not test batched thaw.
 
 To check that the test can fail at all, run it on server builds with one flush removed from `XStore_FrozenFile.cpp` (journal write,
 frozen data, journal clear); never commit those. A mutant that loses nothing means this test cannot detect that omission, not that
