@@ -10,6 +10,8 @@
 #include <limits>
 #include <random>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -68,6 +70,40 @@ TEST(FrozenBlockTest, HeaderIs64BytesAndTheMagicIsNotARowMarker) {
     EXPECT_EQ(sizeof(BlockHeader), 64u);
     EXPECT_NE(BLOCK_MAGIC, 0x00);
     EXPECT_NE(BLOCK_MAGIC, 0x01);
+}
+
+// Version 1 images as written on 2026-12-15, kept as bytes: a later change that stops reading them strands every frozen file
+// on disk. Raw: Rows(1024) as 16 slots, sequence 9. Decode only, so a newer zstd that writes other bytes cannot break it.
+std::string FromHex(std::string_view hex) {
+    std::string out;
+    for (size_t i = 0; i + 1 < hex.size(); i += 2) out.push_back(static_cast<char>(std::stoi(std::string(hex.substr(i, 2)), nullptr, 16)));
+    return out;
+}
+
+TEST(FrozenBlockTest, Version1ImagesStillDecode) {
+    const std::string raw = Rows(1024);
+    const std::pair<Method, std::string_view> golden[] = {
+        {Method::kZstdRows,
+    "fb01010040ca97ac090000000000000010000000000400004f0000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000028b52ffd6000032d0200b2480b832221ffff166cc1166cc1166cc1166cc1166c"
+    "065bb0055bc4166cc116b8055bb0055bb0055bb0055bb0059b017f9810f00700101c7e144854d10eedd082a42c4801"},
+        {Method::kShuffle,
+    "fb010200fdd1541d090000000000000010000000000400005f0000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000028b52ffd600003ad0200b8010301040100010101020003010402030104020003"
+    "01042120a01315ab0108b41422d020855122f0732620c34f40c672fc04642cc74f40c62ac7cf045cc6900c01062f185c"
+    "6870c1e005035cf01b801adde12301"},
+    };
+    for (const auto &[method, hex] : golden) {
+        const std::string image = FromHex(hex);
+        EXPECT_TRUE(LooksFrozen(image.data())) << MethodName(method);
+        EXPECT_EQ(static_cast<uint8_t>(image[0]), BLOCK_MAGIC);
+        EXPECT_EQ(static_cast<uint8_t>(image[2]), static_cast<uint8_t>(method));
+        std::string back(raw.size(), '\x7f');
+        uint64_t sequence = 0;
+        ASSERT_EQ(DecodeBlock(image.data(), image.size(), 1024, 16, back.data(), &sequence), DecodeStatus::kOk) << MethodName(method);
+        EXPECT_EQ(back, raw) << MethodName(method);
+        EXPECT_EQ(sequence, 9u);
+    }
 }
 
 TEST(FrozenBlockTest, ABlockRoundTripsWithItsSequence) {

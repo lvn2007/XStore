@@ -217,6 +217,21 @@ protected:
     uint8_t methods = ALL_METHODS;   // what a FreezeBlock call without options offers
 };
 
+TEST(MinSavingPercentTest, ParsesDigitsFrom5To90AndNothingElse) {
+    unsigned percent = 7;
+    for (const char *good : {"5", "20", "90", "050"}) {
+        EXPECT_TRUE(ParseMinSavingPercent(good, percent)) << good;
+    }
+    ASSERT_TRUE(ParseMinSavingPercent("90", percent));
+    EXPECT_EQ(percent, 90u);
+    percent = 7;
+    for (const char *bad : {"4", "91", "0", "", " 20", "20 ", "+20", "-20", "2e1", "0x14", "20%", "99999999999999999999", "abc"}) {
+        EXPECT_FALSE(ParseMinSavingPercent(bad, percent)) << bad;
+    }
+    EXPECT_FALSE(ParseMinSavingPercent(nullptr, percent));
+    EXPECT_EQ(percent, 7u);   // a refusal leaves the output alone
+}
+
 TEST_F(FrozenFileTest, AFrozenBlockReadsBackAsTheRawRowsAndTakesLessDisk) {
     const uint64_t before = DiskBytes();
     ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);

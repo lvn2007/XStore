@@ -279,7 +279,7 @@ int main(int argc, char *argv[]) {
     // XSTORE_FREEZE_MIN_SAVING: the percent of a block a frozen image must save (digits only, 5..90). Anything else stops the start.
     if (const char *v = std::getenv("XSTORE_FREEZE_MIN_SAVING"); v != nullptr) {
         unsigned percent = 0;
-        if (!walring::ParseMsKnob(v, percent) || percent < 5 || percent > 90) {
+        if (!xstore::frozen::ParseMinSavingPercent(v, percent)) {
             spdlog::error("[CONFIG] - XSTORE_FREEZE_MIN_SAVING=\"{}\": expected an integer 5..90 (percent)", v);
             spdlog::default_logger()->flush();
             exit(1);

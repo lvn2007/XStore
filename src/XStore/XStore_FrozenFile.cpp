@@ -582,6 +582,12 @@ uint64_t NextBlockWithData(int fd, const FreezeMap &map, uint64_t block) {
 }
 
 void SetMinSavingPercent(unsigned percent) { min_saving_percent.store(percent, std::memory_order_relaxed); }
+bool ParseMinSavingPercent(const char *text, unsigned &percent) {
+    unsigned parsed = 0;
+    if (text == nullptr || !walring::ParseMsKnob(text, parsed) || parsed < 5 || parsed > 90) return false;
+    percent = parsed;
+    return true;
+}
 void SetOfferedMethodsForTests(uint8_t methods) { offered_methods.store(methods, std::memory_order_relaxed); }
 uint8_t OfferedMethods() { return offered_methods.load(std::memory_order_relaxed); }
 

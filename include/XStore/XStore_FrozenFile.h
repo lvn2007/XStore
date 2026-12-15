@@ -53,6 +53,8 @@ void SetFaultHookForTests(std::function<bool(FaultPoint)> hook);
 
 // The minimum saving a frozen image must reach, in percent of its block, and the same as a ratio: 100 / (100 - percent).
 void SetMinSavingPercent(unsigned percent);
+// XSTORE_FREEZE_MIN_SAVING: digits only, 5..90. False for anything else (the server then refuses to start).
+[[nodiscard]] bool ParseMinSavingPercent(const char *text, unsigned &percent);
 [[nodiscard]] double DefaultMinRatio();
 
 // The method and column choices of one database, kept between Freeze calls (spec 2026-11-29, "Choosing a method"; spec 2026-12-07).
