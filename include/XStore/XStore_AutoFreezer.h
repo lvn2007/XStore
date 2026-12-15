@@ -16,7 +16,7 @@ class XStore;
 namespace xstore::frozen {
 
 struct AutoFreezeSettings {
-    bool enabled = false;
+    bool enabled = true;   // on by default (2026-12-15); XSTORE_AUTO_FREEZE=0 turns it off
     uint32_t idle_seconds = 3600;
     uint32_t duty_percent = 20;
     uint32_t interval_seconds = 60;

@@ -288,7 +288,7 @@ int main(int argc, char *argv[]) {
         spdlog::info("[CONFIG] - XSTORE_FREEZE_MIN_SAVING = {} %", percent);
     }
 
-    // XSTORE_AUTO_FREEZE (0 or 1, default 0), XSTORE_AUTO_FREEZE_IDLE_SECONDS (3600), _DUTY_PERCENT (20), _INTERVAL_SECONDS (60): the automatic freezer
+    // XSTORE_AUTO_FREEZE (0 or 1, default 1), XSTORE_AUTO_FREEZE_IDLE_SECONDS (3600), _DUTY_PERCENT (20), _INTERVAL_SECONDS (60): the automatic freezer
     // (XStore_AutoFreezer.h). Anything malformed stops the start, as XSTORE_FREEZE_MIN_SAVING does.
     xstore::frozen::AutoFreezeSettings auto_freeze;
     {

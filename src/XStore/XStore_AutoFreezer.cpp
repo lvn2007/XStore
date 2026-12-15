@@ -188,8 +188,10 @@ void StartAutoFreezerThread(const std::string &data_store_dir, const AutoFreezeS
                 const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
                 const PassResult pass = freezer.RunOnce(now_ns, wait_for, stop_flag);
                 if (pass.visits != 0 || pass.paused_by_ring) {
-                    spdlog::info("[AUTO FREEZE] - pass: {} visit(s), {} block(s) frozen (total {}), {} failure(s){}", pass.visits, pass.blocks_frozen,
-                                 freezer.counters().blocks_frozen.load(), pass.failures, pass.paused_by_ring ? ", stopped: a WAL ring is under pressure" : "");
+                    // the console shows warn and above: a pass that froze, failed or paused is what an operator should see
+                    spdlog::log(pass.blocks_frozen != 0 || pass.failures != 0 || pass.paused_by_ring ? spdlog::level::warn : spdlog::level::info,
+                                "[AUTO FREEZE] - pass: {} visit(s), {} block(s) frozen (total {}), {} failure(s){}", pass.visits, pass.blocks_frozen,
+                                freezer.counters().blocks_frozen.load(), pass.failures, pass.paused_by_ring ? ", stopped: a WAL ring is under pressure" : "");
                 }
             } catch (const std::exception &e) {
                 spdlog::error("[AUTO FREEZE] - pass failed: {}", e.what());

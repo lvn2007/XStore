@@ -45,11 +45,14 @@ TEST(AutoFreezerPolicyTest, TheDutyCycleSleepsInProportionToTheWork) {
     EXPECT_EQ(DutySleep(100ms, 250), 0ms) << "above 100 is 100 %";
 }
 
-TEST(AutoFreezerSettingsTest, UnsetMeansOffWithTheDefaults) {
+TEST(AutoFreezerSettingsTest, UnsetMeansOnWithTheDefaults) {
     AutoFreezeSettings s;
     std::string error;
     ASSERT_TRUE(ParseAutoFreezeSettings(nullptr, nullptr, nullptr, nullptr, s, error));
-    EXPECT_FALSE(s.enabled);
+    EXPECT_TRUE(s.enabled);
+    ASSERT_TRUE(ParseAutoFreezeSettings("0", nullptr, nullptr, nullptr, s, error));
+    EXPECT_FALSE(s.enabled) << "XSTORE_AUTO_FREEZE=0 turns it off";
+    ASSERT_TRUE(ParseAutoFreezeSettings(nullptr, nullptr, nullptr, nullptr, s, error));
     EXPECT_EQ(s.idle_seconds, 3600u);
     EXPECT_EQ(s.duty_percent, 20u);
     EXPECT_EQ(s.interval_seconds, 60u);
