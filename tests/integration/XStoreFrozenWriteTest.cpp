@@ -542,4 +542,62 @@ TEST_F(XStoreFrozenWriteTest, AFreezeCallNeverChangesMoreThanMaxBlocksAndRepeats
     ExpectAllProbesEqual();
 }
 
+// Records gathered into one writer batch share their thaws: single rows in 18 frozen blocks cost two journal records (16 blocks each), not 18.
+TEST_F(XStoreFrozenWriteTest, TheWriterThawsTheFrozenBlocksOfAGatheredBatchTogether) {
+    FreezeFrozenDb();
+    constexpr uint64_t BLOCKS = 18, BLOCK_ROWS = 2048;
+    static_assert(BLOCKS > XStoreTunables::FREEZE_BATCH_BLOCKS && BLOCKS <= 2 * XStoreTunables::FREEZE_BATCH_BLOCKS);
+    for (uint64_t b = 0; b < BLOCKS; ++b) {
+        ASSERT_TRUE(BlockFrozen(b * BLOCK_ROWS + 5)) << b;
+    }
+    const uint64_t frozen_before = xstore::frozen::TotalFrozenBlocks().load();
+    std::atomic<int> records{0};
+    xstore::frozen::SetStepHookForTests([&](xstore::frozen::Step step) { records += step == xstore::frozen::Step::kJournalWritten; });
+    walring::PauseWriterForTests(1);
+    std::string first;
+    std::thread caller([&] { first = SyncInsert(5, -2.0); });   // the writer parks holding this record
+    for (int i = 0; i < 5000 && !walring::WriterParkedForTests(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(walring::WriterParkedForTests());
+    for (uint64_t b = 1; b < BLOCKS; ++b) {
+        XStore_Proto::UnaryInsert_REP rep;   // queued behind it: the gather loop takes them into the same batch
+        store->UnaryInsert(T0 + b * BLOCK_ROWS + 5, MakeRow({FDouble(-2.0), FUInt64((b * BLOCK_ROWS + 5) / 50), FBytes(std::string(8, 'b'))}),
+                           "FROZENDB", &rep, XStore_Proto::ASYNC);
+    }
+    walring::PauseWriterForTests(0);
+    caller.join();
+    ASSERT_NE(first.find("[INFO]"), std::string::npos) << first;
+    ASSERT_NE(SyncInsert(45000, 1.0).find("[INFO]"), std::string::npos);   // applied after everything queued above
+    xstore::frozen::SetStepHookForTests({});
+    EXPECT_EQ(records.load(), 2);
+    EXPECT_EQ(xstore::frozen::TotalFrozenBlocks().load(), frozen_before - BLOCKS);
+    for (uint64_t b = 0; b < BLOCKS; ++b) EXPECT_EQ(FirstColumn(b * BLOCK_ROWS + 5), -2.0) << b;
+}
+
+// Nine year files and at most eight writers: some writer's gathered batch holds records of two of them. Each file's blocks thaw under its own record.
+TEST_F(XStoreFrozenWriteTest, AGatheredBatchWithSeveralYearFilesThawsEachOfThem) {
+    static_assert(XStoreTunables::WAL_SHARD_COUNT < 9);
+    constexpr uint64_t YEAR_ROWS = 365 * 86400;   // y = 0 is the fixture's 2020, then 2021..2028
+    for (uint64_t y = 1; y <= 8; ++y) ASSERT_NE(SyncInsert(y * YEAR_ROWS, 1.0).find("[INFO]"), std::string::npos);
+    while (xstore::PendingMaps::AnyPending()) std::this_thread::sleep_for(std::chrono::milliseconds(5));   // a pending fold would refuse the freeze
+    FreezeFrozenDb();
+    const uint64_t frozen_before = xstore::frozen::TotalFrozenBlocks().load();
+    const auto insert_async = [&](uint64_t row) {
+        XStore_Proto::UnaryInsert_REP rep;
+        store->UnaryInsert(T0 + row, MakeRow({FDouble(2.0), FUInt64(1), FBytes(std::string(8, 'y'))}), "FROZENDB", &rep, XStore_Proto::ASYNC);
+    };
+    walring::PauseWriterForTests(1);   // every writer parks at its next batch
+    for (uint64_t y = 0; y <= 8; ++y) insert_async(y * YEAR_ROWS + 1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));   // every writer that got a row is parked holding it
+    for (uint64_t y = 0; y <= 8; ++y) insert_async(y * YEAR_ROWS + 2);
+    walring::PauseWriterForTests(0);
+    for (uint64_t y = 0; y <= 8; ++y) ASSERT_NE(SyncInsert(y * YEAR_ROWS + 3, 3.0).find("[INFO]"), std::string::npos);
+    EXPECT_EQ(xstore::frozen::TotalFrozenBlocks().load(), frozen_before - 9);
+    for (uint64_t y = 0; y <= 8; ++y) {
+        if (y != 0) EXPECT_EQ(FirstColumn(y * YEAR_ROWS), 1.0) << y;
+        EXPECT_EQ(FirstColumn(y * YEAR_ROWS + 1), 2.0) << y;
+        EXPECT_EQ(FirstColumn(y * YEAR_ROWS + 2), 2.0) << y;
+        EXPECT_EQ(FirstColumn(y * YEAR_ROWS + 3), 3.0) << y;
+    }
+}
+
 }  // namespace

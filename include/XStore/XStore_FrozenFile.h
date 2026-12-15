@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -105,6 +106,9 @@ void SaveAfterRun(FreezeMap &map);
 // FreezeBlocks and ThawBlock throw std::bad_alloc only while no whole journal record exists (nothing was changed). Out of memory after that is
 // D1 fail-stop: the file failed and the checkpointer poisoned under the block's lock, then kError / false.
 [[nodiscard]] bool ThawBlock(int fd, FreezeMap &map, uint64_t block);
+// ThawBlock for several blocks of one year file under one journal record: ascending, no block twice, at most FREEZE_BATCH_BLOCKS (more:
+// std::invalid_argument). True only when every listed block is raw on return; a damaged or unreadable one stays frozen and the others are thawed.
+[[nodiscard]] bool ThawBlocks(int fd, FreezeMap &map, std::span<const uint64_t> blocks);
 
 // pwrite of a block's raw rows that leaves whole pages of zeros as holes (the owner's rule: year files stay sparse).
 [[nodiscard]] bool WriteSparse(int fd, uint64_t offset, const char *bytes, size_t length);
@@ -244,7 +248,7 @@ template <class Fn>
 // Every write to a year file's row bytes (the WAL apply on every path, the three deletes) takes its WRITE range lock through LockThawedRows or
 // LockThawedBytes. They take the lock (take()), and with nothing frozen or failed in the process return at once: one relaxed load, no lookup, no
 // allocation. Otherwise, under that lock, they look the file's map up and return holding the lock when none of the blocks the write touches is frozen.
-// A frozen one is thawed with the lock dropped (drop()): ThawBlock takes the WRITE lock of the whole block, and a thread must not hold a range of a
+// A frozen one is thawed with the lock dropped (drop()): ThawBlocks takes the WRITE locks of the whole blocks, and a thread must not hold a range of a
 // file while it waits for an overlapping one. Then the lock is retaken and the blocks checked again: a freeze needs the block's WRITE lock, which
 // overlaps the writer's, so the state cannot change while the writer holds its lock, but a freeze can complete between the thaw and the retake.
 //
@@ -255,13 +259,22 @@ template <class Fn>
 // with no frozen block, so a writer that then finds no map writes into no image. (RemoveDB retires its maps before the unlink, with removed() already
 // true; RemoveDBFiles retires after it.) Throws std::runtime_error, the lock NOT held, when the file is
 // failed (D1), its map has another row length (F6), a thaw fails (D5: at once, nothing written), or LOCK_THAWED_MAX_ROUNDS rounds did not end
-// in a lock over raw blocks; std::bad_alloc propagates too (from ThawBlock only while nothing was journaled). Callers catch std::exception and
+// in a lock over raw blocks; std::bad_alloc propagates too (from a thaw only while nothing was journaled). Callers catch std::exception and
 // fail the write.
 inline constexpr int LOCK_THAWED_MAX_ROUNDS = 1000;
 
 namespace detail {
-// Thaws the frozen blocks among [first, last]; sets `retired` and stops when the map was retired; throws (RefuseWrite) when one cannot be thawed.
-void ThawForWrite(int fd, FreezeMap &map, uint64_t first, uint64_t last, bool &retired);
+// The frozen blocks of one write, thawed FREEZE_BATCH_BLOCKS per journal record: Add its spans in ascending order, then Flush. A block that cannot be
+// thawed refuses the write (throws); a map retired meanwhile sets `retired` and ends the thawing.
+struct ThawQueue {
+    int fd;
+    FreezeMap &map;
+    std::array<uint64_t, XStoreTunables::FREEZE_BATCH_BLOCKS> blocks{};
+    size_t count = 0;
+    bool retired = false;
+    void Add(uint64_t first, uint64_t last);
+    void Flush();
+};
 [[noreturn]] void RefuseWrite(const FreezeMap &map, const char *why);
 // True when `fd`'s file has no name left, or fstat fails.
 [[nodiscard]] bool Unlinked(int fd);
@@ -288,11 +301,10 @@ template <class Blocks, class Take, class Drop, class Removed>
         drop();
         if (Unlinked(fd)) return false;   // after MapFor: a descriptor still linked here means the map is its own file's
         if (round == LOCK_THAWED_MAX_ROUNDS) RefuseWrite(*map, "freezes or removals kept slipping in between its thaw and its lock");
-        bool retired = false;
-        blocks(*map, [&](uint64_t first, uint64_t last) {
-            if (!retired) ThawForWrite(fd, *map, first, last, retired);
-        });
-        if (retired && removed()) return false;
+        ThawQueue queue{.fd = fd, .map = *map};
+        blocks(*map, [&](uint64_t first, uint64_t last) { queue.Add(first, last); });
+        queue.Flush();
+        if (queue.retired && removed()) return false;
         take();
     }
 }

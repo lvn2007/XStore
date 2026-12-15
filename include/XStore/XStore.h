@@ -21,6 +21,7 @@
 #include <mutex>
 #include <set>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -1890,6 +1891,10 @@ class XStore {
         [[nodiscard]] static bool ApplyWalRecord(const WalRecord &record_to_apply,
                                                   const std::shared_ptr<walring::Ring> &ring = nullptr,
                                                   uint64_t ring_lsn_end = 0);
+
+        // Before the WAL writer applies a gathered batch: thaws the frozen blocks its records will write, FREEZE_BATCH_BLOCKS per journal record.
+        // Best effort: whatever it leaves frozen, ApplyWalRecord thaws (or refuses) through LockThawedRows as if this had not run.
+        static void ThawAhead(std::span<const WalRecord *const> records) noexcept;
 
         // Body of one shard's dedicated writer thread: waits (bounded by
         // WAL_GROUP_COMMIT_WINDOW_US) for the first record, then actively

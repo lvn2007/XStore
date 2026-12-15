@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -18,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <numeric>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -31,6 +33,7 @@
 #include "include/XStore/XStore_FrozenBlock.h"
 #include "include/XStore/XStore_FrozenFile.h"
 #include "include/XStore/XStore_ScanLock.h"
+#include "include/XStore/XStore_Tunables.h"
 #include "include/XStore/XStore_WalCheckpoint.h"
 #include "XStoreFrozenTestSupport.h"
 #include "XStoreTestSupport.h"
@@ -2283,6 +2286,114 @@ TEST_F(FrozenFileTest, OutOfMemoryDuringJournalRecoveryFailStopsAndKeepsTheRecor
         EXPECT_TRUE(map->IsFrozen(1));
         EXPECT_TRUE(ReadAllRaw() == snapshot);
     }
+}
+
+TEST_F(FrozenFileTest, AThawOfSeveralBlocksUsesOneJournalRecordAndOneDataSync) {
+    for (const uint64_t block : {1u, 2u, 9u}) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
+    int records = 0, synced = 0;
+    SetStepHookForTests([&](Step step) {
+        records += step == Step::kJournalWritten;
+        synced += step == Step::kDataSynced;
+    });
+    const std::array<uint64_t, 4> blocks{1, 2, 3, 9};   // 3 is raw already: left out of the record
+    EXPECT_TRUE(ThawBlocks(fd, *map, blocks));
+    SetStepHookForTests({});
+    EXPECT_EQ(records, 1);
+    EXPECT_EQ(synced, 1);
+    for (const uint64_t block : blocks) EXPECT_FALSE(map->IsFrozen(block));
+    EXPECT_EQ(ReadAll(), snapshot);
+    EXPECT_EQ(fs::file_size(JournalFile()), 0u);
+    std::array<uint64_t, XStoreTunables::FREEZE_BATCH_BLOCKS + 1> many{};
+    std::iota(many.begin(), many.end(), uint64_t{0});
+    EXPECT_THROW((void)ThawBlocks(fd, *map, many), std::invalid_argument);
+}
+
+TEST_F(FrozenFileTest, AThawBatchCrashedAtAnyStepIsRecoveredToTheSameRows) {
+    const std::array<uint64_t, 3> blocks{1, 2, 4};
+    // kDataWritten is reached once per block: crash after the first and after the last.
+    for (const auto &[crash_at, nth] : {std::pair{Step::kJournalWritten, 1}, std::pair{Step::kDataWritten, 1}, std::pair{Step::kDataWritten, 3},
+                                        std::pair{Step::kDataSynced, 1}, std::pair{Step::kMapSaved, 1}}) {
+        SCOPED_TRACE("step " + std::to_string(static_cast<int>(crash_at)) + " time " + std::to_string(nth));
+        FreshFile();
+        for (const uint64_t block : blocks) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
+        int seen = 0;
+        SetStepHookForTests([&](Step step) { if (step == crash_at && ++seen == nth) throw CrashInjected{}; });
+        EXPECT_THROW((void)ThawBlocks(fd, *map, blocks), CrashInjected);
+        SetStepHookForTests({});
+        EXPECT_FALSE(map->failed()) << "a crash runs no fail-stop code";
+        Restart();
+        EXPECT_EQ(ReadAllRaw(), snapshot);
+        for (const uint64_t block : blocks) EXPECT_FALSE(map->IsFrozen(block)) << "a journalled thaw is completed by the recovery";
+    }
+}
+
+TEST_F(FrozenFileTest, ATornThawBatchRecordLeavesEveryBlockFrozen) {
+    const std::array<uint64_t, 3> blocks{1, 2, 4};
+    for (const uint64_t block : blocks) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
+    SetStepHookForTests([](Step step) { if (step == Step::kJournalWritten) throw CrashInjected{}; });
+    EXPECT_THROW((void)ThawBlocks(fd, *map, blocks), CrashInjected);
+    SetStepHookForTests({});
+    fs::resize_file(JournalFile(), fs::file_size(JournalFile()) / 2);
+    Restart();
+    for (const uint64_t block : blocks) EXPECT_TRUE(map->IsFrozen(block));
+    EXPECT_EQ(ReadAllRaw(), snapshot);
+}
+
+TEST_F(FrozenFileTest, AThawBatchThatFailsAtItsSecondBlockKeepsTheFirstAndLeavesTheRestFrozen) {
+    const std::array<uint64_t, 3> blocks{1, 2, 4};
+    for (const uint64_t block : blocks) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
+    int writes = 0;
+    SetFaultHookForTests([&](FaultPoint point) { return point == FaultPoint::kPartialWrite && ++writes == 2; });
+    EXPECT_FALSE(ThawBlocks(fd, *map, blocks));
+    SetFaultHookForTests({});
+    EXPECT_FALSE(map->failed());
+    EXPECT_FALSE(map->IsFrozen(1));
+    EXPECT_TRUE(map->IsFrozen(2));
+    EXPECT_TRUE(map->IsFrozen(4));
+    EXPECT_EQ(fs::file_size(JournalFile()), 0u);
+    EXPECT_EQ(ReadAllRaw(), snapshot);
+    EXPECT_TRUE(ThawBlocks(fd, *map, blocks));
+    EXPECT_EQ(ReadAll(), snapshot);
+}
+
+TEST_F(FrozenFileTest, AThawBatchWhoseDataSyncFailsIsFailStoppedAndRedoneAtRestart) {
+    const std::array<uint64_t, 2> blocks{1, 2};
+    for (const uint64_t block : blocks) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
+    SetFaultHookForTests([](FaultPoint point) { return point == FaultPoint::kDataSync; });
+    EXPECT_FALSE(ThawBlocks(fd, *map, blocks));
+    SetFaultHookForTests({});
+    ExpectFailStopped();
+    Restart();
+    for (const uint64_t block : blocks) EXPECT_FALSE(map->IsFrozen(block));
+    EXPECT_EQ(ReadAllRaw(), snapshot);
+}
+
+TEST_F(FrozenFileTest, ADamagedBlockStaysFrozenAndTheOthersOfItsBatchThaw) {
+    const std::array<uint64_t, 2> blocks{1, 2};
+    for (const uint64_t block : blocks) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
+    const off_t at = static_cast<off_t>(Geometry::For(ROW_LENGTH).ByteOffset(1) + 100);
+    char byte = 0;
+    ASSERT_EQ(pread(fd, &byte, 1, at), 1);
+    byte = static_cast<char>(byte ^ 0x55);
+    ASSERT_EQ(pwrite(fd, &byte, 1, at), 1);
+    EXPECT_FALSE(ThawBlocks(fd, *map, blocks));
+    EXPECT_TRUE(map->IsFrozen(1));
+    EXPECT_FALSE(map->IsFrozen(2));
+    EXPECT_FALSE(map->failed());
+}
+
+TEST_F(FrozenFileTest, AWriteIntoSeveralFrozenBlocksThawsThemUnderOneRecord) {
+    for (const uint64_t block : {1u, 2u, 4u}) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
+    const Geometry g = Geometry::For(ROW_LENGTH);
+    const std::array<uint64_t, 3> offsets{g.ByteOffset(1), g.ByteOffset(2), g.ByteOffset(4)};
+    int records = 0, taken = 0, dropped = 0;
+    SetStepHookForTests([&](Step step) { records += step == Step::kJournalWritten; });
+    EXPECT_TRUE(LockThawedRows(path, fd, offsets.data(), offsets.size(), ROW_LENGTH, [&] { ++taken; }, [&] { ++dropped; }, NotRemoved));
+    SetStepHookForTests({});
+    EXPECT_EQ(records, 1);
+    EXPECT_EQ(taken, 2);
+    EXPECT_EQ(dropped, 1);
+    EXPECT_EQ(ReadAll(), snapshot);
 }
 
 }  // namespace

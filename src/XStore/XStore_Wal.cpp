@@ -26,6 +26,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <tuple>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -578,6 +579,56 @@ bool XStore::ApplyWalRecord(const WalRecord &record_to_apply, const std::shared_
     if (zmap_obs_end.capacity() > kKeepBatchValues) zmap_obs_end = std::vector<size_t>{};
     if (catidx_value_end.capacity() > kKeepBatchValues) catidx_value_end = std::vector<size_t>{};
     return all_rows_ok;
+}
+
+void XStore::ThawAhead(std::span<const WalRecord *const> records) noexcept try {
+    struct Hit {
+        const std::string *path;   // CachedYearFilePath's entry: stable for this thread, one per file
+        uint64_t block;
+        const WalRecord *record;
+    };
+    std::vector<Hit> hits;   // allocates only when a record hits a frozen block
+    for (const WalRecord *record : records) {
+        if (record->row_count == 0 || record->wire.size() != record->row_count * record->RowStride()) continue;
+        if (!CfgEpochCurrent(record->db_name, record->cfg_epoch)) continue;
+        const TimeStruct first_ts(record->EpochAt(0), record->time_resolution);
+        const std::string &path = CachedYearFilePath(record->db_base_path, first_ts.year);
+        const std::shared_ptr<xstore::frozen::FreezeMap> map = xstore::frozen::MapFor(path);
+        if (!map || map->failed() || map->FrozenCount() == 0 ||
+            !xstore::frozen::LayoutMatches(*map, static_cast<uint16_t>(record->row_length))) {
+            continue;
+        }
+        for (size_t r = 0; r < record->row_count; ++r) {
+            const uint64_t block = map->geometry().BlockOfRow(record->EpochAt(r) - first_ts.first_epoch);
+            // Rows are ascending, so one block's rows are adjacent.
+            if (map->IsFrozen(block) && (hits.empty() || hits.back().path != &path || hits.back().block != block)) {
+                hits.push_back({&path, block, record});
+            }
+        }
+    }
+    if (hits.empty()) return;
+    std::sort(hits.begin(), hits.end(), [](const Hit &a, const Hit &b) { return std::tie(*a.path, a.block) < std::tie(*b.path, b.block); });
+    hits.erase(std::unique(hits.begin(), hits.end(), [](const Hit &a, const Hit &b) { return a.path == b.path && a.block == b.block; }), hits.end());
+
+    for (size_t first = 0, end = 0; first < hits.size(); first = end) {
+        while (end < hits.size() && hits[end].path == hits[first].path) ++end;
+        const WalRecord &record = *hits[first].record;
+        const std::string &path = *hits[first].path;
+        const TimeStruct first_ts(record.EpochAt(0), record.time_resolution);
+        const std::shared_ptr<int> fd = GetOrOpenFile(path, record.row_length, first_ts.last_epoch - first_ts.first_epoch);
+        // Checked again after the open, as ApplyWalRecord does: a removal waits for this fd, and a record stale by now thaws nothing.
+        if (!fd || !CfgEpochCurrent(record.db_name, record.cfg_epoch)) continue;
+        const std::shared_ptr<xstore::frozen::FreezeMap> map = xstore::frozen::MapFor(path);
+        if (!map) continue;
+        std::array<uint64_t, XStoreTunables::FREEZE_BATCH_BLOCKS> batch;
+        for (size_t i = first; i < end;) {
+            size_t count = 0;
+            while (count < batch.size() && i < end) batch[count++] = hits[i++].block;
+            static_cast<void>(xstore::frozen::ThawBlocks(*fd, *map, {batch.data(), count}));
+        }
+    }
+} catch (const std::exception &e) {
+    spdlog::warn("[WAL APPLY] - Thawing ahead failed, the records thaw their blocks one by one: {}", e.what());
 }
 
 bool XStore::EnqueueWalRecord(WalRecord record, bool *overloaded) {
@@ -1564,6 +1615,15 @@ void XStore::WalWriterLoop(size_t shard_idx, std::shared_ptr<walring::Ring> preo
                 // ring space could not be reserved, or whose WAL write/sync
                 // failed, is not applied at all.
                 if (walring::ConsumeInjectedWriterApplyThrow()) throw std::runtime_error("injected writer apply exception");
+                // Cold-block compression: the frozen blocks these records write are thawed first, many per journal record.
+                if (xstore::frozen::FreezeRegistry::Any()) [[unlikely]] {
+                    thread_local std::vector<const WalRecord *> ahead;
+                    ahead.clear();
+                    for (size_t i = pos; i < end; ++i) {
+                        if (record_file[i]->reserved && record_file[i]->durable) ahead.push_back(&batch[i]);
+                    }
+                    ThawAhead(ahead);
+                }
                 for (size_t i = pos; i < end; ++i) {
                     const SubBatchFile &file = *record_file[i];
                     // Invariant: a data-file write only happens for a record whose

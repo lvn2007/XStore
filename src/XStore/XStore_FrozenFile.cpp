@@ -424,7 +424,7 @@ bool SyncData(int fd) { return !Fail(FaultPoint::kDataSync) && fdatasync(fd) == 
 // `image_size`: the length of the image the block holds (0 for a redo, which has no undo). The pages it spans are allocated, and they are written
 // densely, zeros included, so that an undo can put the image back without a new block; the rest of the block is written sparse. Once the rows are
 // synced the zero pages of the span are punched (best effort).
-Applied ApplyThaw(int fd, const Geometry &g, uint64_t block, std::string_view raw, size_t image_size) {
+Applied WriteThawRows(int fd, const Geometry &g, uint64_t block, std::string_view raw, size_t image_size) {
     if (Fail(FaultPoint::kDataWrite)) return Applied::kWriteFailed;
     const bool partial = Fail(FaultPoint::kPartialWrite);   // the first half of the rows reaches the file, then the write fails
     const size_t length = partial ? raw.size() / 2 : raw.size();
@@ -438,8 +438,20 @@ Applied ApplyThaw(int fd, const Geometry &g, uint64_t block, std::string_view ra
         return Applied::kWriteFailed;
     }
     Reached(Step::kDataWritten);
-    if (Fail(FaultPoint::kDataSync) || fdatasync(fd) != 0) return Applied::kSyncFailed;
-    PunchZeroPages(fd, offset, raw.data(), dense);
+    return Applied::kOk;
+}
+
+// The zero pages of the image's span, punched once the rows are synced (best effort).
+void PunchThawZeros(int fd, const Geometry &g, uint64_t block, std::string_view raw, size_t image_size) {
+    const uint64_t offset = g.ByteOffset(block);
+    PunchZeroPages(fd, offset, raw.data(), std::min(raw.size(), PageSpan(offset, image_size, raw.size())));
+}
+
+Applied ApplyThaw(int fd, const Geometry &g, uint64_t block, std::string_view raw, size_t image_size) {
+    const Applied written = WriteThawRows(fd, g, block, raw, image_size);
+    if (written != Applied::kOk) return written;
+    if (!SyncData(fd)) return Applied::kSyncFailed;
+    PunchThawZeros(fd, g, block, raw, image_size);
     return Applied::kOk;
 }
 
@@ -792,43 +804,81 @@ FreezeResult FreezeBlock(int fd, FreezeMap &map, uint64_t block, const Options &
     return item.result;
 }
 
-bool ThawBlock(int fd, FreezeMap &map, uint64_t block) {
+bool ThawBlock(int fd, FreezeMap &map, uint64_t block) { return ThawBlocks(fd, map, {&block, 1}); }
+
+bool ThawBlocks(int fd, FreezeMap &map, std::span<const uint64_t> blocks) {
+    if (blocks.size() > XStoreTunables::FREEZE_BATCH_BLOCKS) throw std::invalid_argument("ThawBlocks: more blocks than a batch holds");
+    if (blocks.empty()) return true;
     const Geometry &g = map.geometry();
-    if (block >= map.block_count() || !Writable(fd)) return false;
-    FileRangeLockGuard guard(map.data_path(), g.ByteOffset(block), g.ByteLength(block), FileRangeLock::LockType::WRITE);
+    if (blocks.back() >= map.block_count() || !Writable(fd)) return false;
+    std::array<FileRangeLock::Run, XStoreTunables::FREEZE_BATCH_BLOCKS> runs;
+    for (size_t i = 0; i < blocks.size(); ++i) runs[i] = {g.ByteOffset(blocks[i]), g.ByteLength(blocks[i])};
+    // Exactly the listed blocks, all at once: taken one by one while holding others, they would deadlock against a scan's chunk lock.
+    const FileRangeLockRunsGuard guard(map.data_path(), runs.data(), blocks.size());
     std::lock_guard op(map.op_mutex());
     if (map.retired() || map.failed()) return false;
-    if (!map.IsFrozen(block)) return true;
 
-    std::string image, raw;
-    // Damaged or unreadable: never thawed (the image is the only copy of the rows; writing anything else over it would lose them for good).
-    if (ReadImage(fd, map, block, image) != BlockRead::kOk || DecodeImage(map, block, image, raw) != BlockRead::kOk) return false;
-    const uint64_t sequence = map.Sequence(block) + 1;
+    struct Held {
+        std::string image, raw;
+    };
+    std::array<Held, XStoreTunables::FREEZE_BATCH_BLOCKS> held;
+    std::array<JournalBlock, XStoreTunables::FREEZE_BATCH_BLOCKS> entries;
+    size_t count = 0;
+    bool all = true;
+    for (const uint64_t block : blocks) {
+        if (!map.IsFrozen(block)) continue;
+        Held &h = held[count];
+        // Damaged or unreadable: never thawed (the image is the only copy of the rows; writing anything else over it would lose them for good).
+        if (ReadImage(fd, map, block, h.image) != BlockRead::kOk || DecodeImage(map, block, h.image, h.raw) != BlockRead::kOk) {
+            all = false;
+            continue;
+        }
+        entries[count] = {block, map.Sequence(block) + 1, h.raw};
+        ++count;
+    }
+    if (count == 0) return all;
+    const std::span<const JournalBlock> record(entries.data(), count);
+    const uint64_t first = record.front().block;
     if (!map.EnsureMarker()) return false;   // F2 (a post-journal Save then never has to create it)
-    const JournalBlock entry{block, sequence, raw};
-    const JournalWriteResult journaled = JournalWrite(map, Kind::kThaw, {&entry, 1});   // throws only with no whole record
+    const JournalWriteResult journaled = JournalWrite(map, Kind::kThaw, record);   // throws only with no whole record
     try {   // D1, as in FreezeBlock
         switch (journaled) {
             case JournalWriteResult::kOk: break;
             case JournalWriteResult::kNotWritten: return false;
-            case JournalWriteResult::kSyncFailed: FailStop(map, block, "thaw journal sync", errno); return false;
-            case JournalWriteResult::kLiveRecord: FailStop(map, block, "thaw journal (a live record was never redone)", EEXIST); return false;
+            case JournalWriteResult::kSyncFailed: FailStop(map, first, "thaw journal sync", errno); return false;
+            case JournalWriteResult::kLiveRecord: FailStop(map, first, "thaw journal (a live record was never redone)", EEXIST); return false;
         }
         Reached(Step::kJournalWritten);
-        const Applied applied = ApplyThaw(fd, g, block, raw, image.size());
-        if (applied != Applied::kOk) {
-            if (applied == Applied::kWriteFailed && UndoThaw(fd, g, block, image)) {
-                ClearOrFailStop(map, block, "thaw journal clear");
+        const auto punch = [&](size_t n) {
+            for (size_t i = 0; i < n; ++i) PunchThawZeros(fd, g, record[i].block, record[i].bytes, held[i].image.size());
+        };
+        for (size_t k = 0; k < count; ++k) {
+            const uint64_t block = record[k].block;
+            const Applied applied = WriteThawRows(fd, g, block, record[k].bytes, held[k].image.size());
+            if (applied == Applied::kOk) continue;
+            if (UndoThaw(fd, g, block, held[k].image)) {
+                // The blocks before k are whole and the undo's sync covers them: commit them. The blocks behind k were not touched.
+                if (k == 0) {
+                    ClearOrFailStop(map, block, "thaw journal clear");
+                } else {
+                    punch(k);
+                    static_cast<void>(Commit(map, Kind::kThaw, record.first(k)));
+                }
                 return false;
             }
             // The map still says frozen: a block that is now partly raw decodes as damaged, its rows read absent.
-            FailStop(map, block, applied == Applied::kSyncFailed ? "thaw data sync" : "thaw undo", errno);
+            FailStop(map, block, "thaw undo", errno);
+            return false;
+        }
+        if (!SyncData(fd)) {   // the batch's one data sync
+            FailStop(map, first, "thaw data sync", errno);
             return false;
         }
         Reached(Step::kDataSynced);
-        return Commit(map, Kind::kThaw, {&entry, 1});
+        punch(count);
+        return Commit(map, Kind::kThaw, record) && all;
     } catch (const std::bad_alloc &) {
-        FailStop(map, block, "thaw (out of memory after its journal record)", ENOMEM);
+        FailStop(map, first, "thaw (out of memory after its journal record)", ENOMEM);
         return false;
     }
 }
@@ -1075,15 +1125,24 @@ void RefuseWrite(const FreezeMap &map, const char *why) {
     throw std::runtime_error("write to " + std::filesystem::path(map.data_path()).filename().string() + " refused: " + why);
 }
 
-void ThawForWrite(int fd, FreezeMap &map, uint64_t first, uint64_t last, bool &retired) {
-    for (uint64_t b = map.NextFrozenAtOrAfter(first, last + 1); b < map.block_count(); b = map.NextFrozenAtOrAfter(b + 1, last + 1)) {
-        if (ThawBlock(fd, map, b)) continue;
-        if (map.retired()) {
-            retired = true;
-            return;
-        }
-        RefuseWrite(map, ("block " + std::to_string(b) + " cannot be thawed").c_str());
+void ThawQueue::Add(uint64_t first, uint64_t last) {
+    for (uint64_t b = map.NextFrozenAtOrAfter(first, last + 1); !retired && b < map.block_count(); b = map.NextFrozenAtOrAfter(b + 1, last + 1)) {
+        blocks[count++] = b;
+        if (count == blocks.size()) Flush();
     }
+}
+
+void ThawQueue::Flush() {
+    const std::span<const uint64_t> batch(blocks.data(), count);
+    count = 0;
+    if (retired || batch.empty() || ThawBlocks(fd, map, batch)) return;
+    if (map.retired()) {
+        retired = true;
+        return;
+    }
+    // One attempt (D5). Name a block that stayed frozen; with none, the journal clear failed and the file is failed.
+    const auto stuck = std::find_if(batch.begin(), batch.end(), [&](uint64_t b) { return map.IsFrozen(b); });
+    RefuseWrite(map, ("block " + std::to_string(stuck != batch.end() ? *stuck : batch.front()) + " cannot be thawed").c_str());
 }
 
 }  // namespace detail
