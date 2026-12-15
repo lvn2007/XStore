@@ -176,12 +176,18 @@ protected:
     std::filesystem::path DbDir(const char *db) const { return BasePath(db); }
     std::string YearFile(const char *db) const { return BasePath(db) + "/" + std::to_string(YEAR) + ".XSTORE"; }
 
+    // Bytes in the year files' data ranges. Not st_blocks: that also counts ext4's extent-tree block, which a file in more than four pieces needs.
     uint64_t DiskBytes(const char *db) {
         uint64_t total = 0;
         for (const auto &entry : std::filesystem::directory_iterator(DbDir(db))) {
             if (entry.path().extension() != ".XSTORE") continue;
-            struct stat st {};
-            if (stat(entry.path().c_str(), &st) == 0) total += static_cast<uint64_t>(st.st_blocks) * 512;
+            const int fd = open(entry.path().c_str(), O_RDONLY);
+            EXPECT_GE(fd, 0) << entry.path();
+            for (off_t data = lseek(fd, 0, SEEK_DATA), hole = 0; data >= 0; data = lseek(fd, hole, SEEK_DATA)) {
+                hole = lseek(fd, data, SEEK_HOLE);
+                total += static_cast<uint64_t>(hole - data);
+            }
+            close(fd);
         }
         return total;
     }
