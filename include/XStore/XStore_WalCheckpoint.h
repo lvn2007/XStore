@@ -59,6 +59,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace walring {
 
@@ -73,6 +74,13 @@ extern PaddedAtomicI64 last_writer_activity_ns;
 // Parses an ops knob given in milliseconds (XSTORE_CKPT_IDLE_MS / XSTORE_CKPT_MAX_AGE_MS): the text must
 // start with a digit and be all digits (no whitespace, sign, hex or trailing junk) and fit an unsigned.
 bool ParseMsKnob(const char *text, unsigned &out);
+
+// Implemented by the frozen-file code (XStore_FrozenFile.cpp). A thaw leaves its journal record live and the checkpointer settles it (SettlePendingThaws: data
+// sync, .frz removal, journal clear) before it syncs the file for a cycle or a replay: no WAL record that wrote into a thawed block may be trimmed, nor a
+// direct write acknowledged, while the record is live (a restart would redo it over the write). SettleThawsOf: false = the settle failed (the file is
+// fail-stopped and the checkpointer poisoned). AppendPendingThawPaths: the files that have live thaw records.
+[[nodiscard]] bool SettleThawsOf(const std::string &data_path);
+void AppendPendingThawPaths(std::vector<std::string> &out);
 
 // RAII boot hold (see Checkpointer::HoldForBoot).
 class BootHold {
@@ -138,6 +146,8 @@ public:
     // Does NOT take cycle_mutex_: concurrent calls (one per WAL shard) and a running cycle overlap, except that
     // syncs of one path (file or directory) are mutually exclusive, each held across its Poison().
     [[nodiscard]] bool SyncPathsForReplay(const std::set<std::string> &paths);
+    // One data-file fdatasync, with the hooks and the poison rule, for a caller that is not a cycle (the settle of the thaws). True: synced, or the file is gone.
+    [[nodiscard]] bool SyncDataFileOnce(const std::string &path);
 
     // Data files fdatasync'd by the last successful cycle. Only files dirtied since the cycle before it,
     // so it is NOT a "durable" set (clean-since-then files are absent): never gate MarkClean on it.

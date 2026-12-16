@@ -129,6 +129,19 @@ public:
 
     // The one operation at a time per file: freeze, thaw and recovery hold it. SetFrozen/SetRaw/Save/Load/RebuildFromBlocks are called under it.
     [[nodiscard]] TicketMutex &op_mutex() { return op_mutex_; }
+    // The thaws whose journal records are still live (the data sync, the .frz removal and the journal clear are left to SettlePendingThaws): the end of
+    // those records in the journal (0: none), under op_mutex(); and how many blocks they hold, readable without it. A file with pending thaws is not
+    // replaced by another layout (FreezeRegistry::GetOrCreate) and is settled by the checkpointer before it syncs the file.
+    [[nodiscard]] uint64_t journal_end() const { return journal_end_; }
+    [[nodiscard]] uint32_t PendingThaws() const { return pending_thaws_.load(std::memory_order_acquire); }
+    void AddPendingThaws(uint64_t end, uint32_t blocks) {
+        journal_end_ = end;
+        pending_thaws_.fetch_add(blocks, std::memory_order_acq_rel);
+    }
+    void ClearPendingThaws() {
+        journal_end_ = 0;
+        pending_thaws_.store(0, std::memory_order_release);
+    }
     void SetFrozen(uint64_t block, uint32_t image_length, uint64_t sequence);
     void SetRaw(uint64_t block, uint64_t sequence);
 
@@ -188,6 +201,8 @@ private:
     mutable std::atomic<bool> marker_durable_{false};
     mutable bool journal_synced_{false};   // under op_mutex_
     mutable bool frz_removed_{false};      // under op_mutex_
+    uint64_t journal_end_ = 0;             // under op_mutex_
+    std::atomic<uint32_t> pending_thaws_{0};
     TicketMutex op_mutex_;
 };
 
@@ -222,6 +237,8 @@ public:
     // A clean shutdown: writes back the .frz of every map whose thaws removed it, so the next start loads it instead of reading every block. Failed,
     // retired and kept maps are skipped; a failure is logged (the next start rebuilds the map).
     void SaveRemovedFrz();
+    // Appends the data path of every map that has pending thaws and is neither retired nor failed (a failed one keeps its journal for the next start).
+    void PendingThawPaths(std::vector<std::string> &out) const;
     void Clear();                                      // tests: kept maps too
 
 private:

@@ -135,6 +135,7 @@ TEST_F(XStoreFrozenRestartTest, ACleanShutdownWritesBackTheFrzAThawRemoved) {
     const uint64_t frozen = FrozenBlocksOf(YearFile("FROZENDB"));
     ASSERT_NE(SyncInsert(5000, -1.0).find("[INFO]"), std::string::npos);   // thaws one block
     ASSERT_EQ(FrozenBlocksOf(YearFile("FROZENDB")), frozen - 1);
+    ASSERT_TRUE(walring::Checkpointer::Instance().RunCycle());   // the thaw's journal record is live until the checkpointer settles it; the settle removes the .frz
     ASSERT_FALSE(fs::exists(FrozenDbFile("2020.frz")));
     XStore::Shutdown();
     EXPECT_TRUE(fs::exists(FrozenDbFile("2020.frz")));

@@ -284,6 +284,11 @@ Checkpointer::SyncResult Checkpointer::SyncDirectoriesOf(const std::vector<std::
     return worst;
 }
 
+bool Checkpointer::SyncDataFileOnce(const std::string &path) {
+    const SyncResult result = SyncDataFile(path);
+    return result == SyncResult::kOk || result == SyncResult::kSkipped;
+}
+
 bool Checkpointer::SyncPathsForReplay(const std::set<std::string> &paths) {
     if (const unsigned delay_ms = replay_sync_delay_ms_.load(std::memory_order_relaxed); delay_ms != 0) {
         const uint64_t before = cycles_.load(std::memory_order_relaxed);
@@ -297,6 +302,7 @@ bool Checkpointer::SyncPathsForReplay(const std::set<std::string> &paths) {
     if (poisoned_.load(std::memory_order_acquire)) return false;
     std::set<std::string> synced;
     for (const std::string &path : paths) {
+        if (!SettleThawsOf(path)) return false;   // before the sync: a write acknowledged here must not meet a live thaw record
         switch (SyncDataFile(path)) {
             case SyncResult::kOk: synced.insert(path); break;
             case SyncResult::kSkipped: break;
@@ -368,11 +374,17 @@ bool Checkpointer::RunCycleLocked() {
 
     // (2) Merge newly dirty files into whatever a failed cycle left behind.
     for (const auto &entry : Dirty().Take().ranges) carried_.insert(entry.first);
+    {   // After the snapshot: every thaw record that is live when a record below the snapshot was applied is settled before the checkpoint passes it.
+        std::vector<std::string> pending;
+        AppendPendingThawPaths(pending);
+        for (std::string &path : pending) carried_.insert(std::move(path));
+    }
 
     // (3) fdatasync each file by path (a throwaway fd: an fd-cache eviction cannot hide it).
     bool ok = true;
     std::unordered_set<std::string> synced;
     for (const std::string &path : carried_) {
+        if (!SettleThawsOf(path)) return false;   // fail-stopped: the checkpoint stays where it is
         switch (SyncDataFile(path)) {
             case SyncResult::kOk: synced.insert(path); break;
             case SyncResult::kSkipped: break;

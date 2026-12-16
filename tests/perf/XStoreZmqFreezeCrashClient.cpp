@@ -151,12 +151,18 @@ int Run(Session &session, unsigned long long rows, int seconds) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     long long frozen = 0, thawed = 0;
     int cycles = 0;
-    const auto write = [&](const std::vector<unsigned long long> &picked) {
+    // `passes` rewrites of rows of the same blocks under one "write" operation: a second pass lands in blocks the first one thawed, whose journal record
+    // is still live (the checkpointer settles it later), the case a checkpoint that trims too early would lose.
+    const auto write = [&](const std::vector<unsigned long long> &picked, int passes = 1) {
         const long long begin = EpochMs();
-        const std::vector<unsigned long long> batch = PickRows(picked, rows, rng);
-        const bool ok = session.Write(batch);
-        if (ok) session.Op("write", begin, static_cast<long long>(batch.size()));
-        return ok;
+        size_t count = 0;
+        for (int pass = 0; pass < passes; ++pass) {
+            const std::vector<unsigned long long> batch = PickRows(picked, rows, rng);
+            if (!session.Write(batch)) return false;
+            count += batch.size();
+        }
+        session.Op("write", begin, static_cast<long long>(count));
+        return true;
     };
     const auto quiet = [&](int ms) {
         const long long begin = EpochMs();
@@ -173,7 +179,7 @@ int Run(Session &session, unsigned long long rows, int seconds) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         std::set<unsigned long long> written;
         while (written.size() < 4) written.insert(rng() % blocks);
-        if (!write({written.begin(), written.end()})) return 1;   // thaws four frozen blocks on the way
+        if (!write({written.begin(), written.end()}, 2)) return 1;   // thaws four frozen blocks on the way, then writes into them again
         quiet(300);
         // An explicit thaw takes the lowest still-frozen blocks. One block on odd cycles: its journal record is then the last one.
         const uint32_t want = cycles % 2 == 0 ? 4 : 1;

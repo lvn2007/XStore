@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -187,6 +188,21 @@ protected:
     std::string JournalBytes() const {
         std::ifstream in(JournalFile(), std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    void WriteJournalBytes(const std::string &bytes) const {
+        std::ofstream out(JournalFile(), std::ios::binary | std::ios::trunc);
+        out << bytes;
+    }
+    // The journal record of a thaw of `block`, left behind by a crash right after it was written: the block is frozen, the thaw "crashes", and the
+    // restart redoes it (the block is raw again afterwards).
+    std::string CrashedThawRecord(uint64_t block) {
+        EXPECT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
+        SetStepHookForTests([](Step step) { if (step == Step::kJournalWritten) throw CrashInjected{}; });
+        EXPECT_THROW((void)ThawBlock(fd, *map, block), CrashInjected);
+        SetStepHookForTests({});
+        std::string record = JournalBytes();
+        Restart();
+        return record;
     }
     // The fail-stop state of D1: the file failed, the gate open, the checkpointer poisoned, both operations refused, the journal untouched by them.
     void ExpectFailStopped() {
@@ -643,7 +659,7 @@ TEST_F(FrozenFileTest, AThawWhoseFrzRemovalFailsFailsTheFileAndARestartCompletes
     SetFaultHookForTests([](FaultPoint point) { return point == FaultPoint::kCommitRemove; });
     EXPECT_FALSE(ThawBlock(fd, *map, 1));
     SetFaultHookForTests({});
-    EXPECT_TRUE(map->IsFrozen(1));
+    EXPECT_FALSE(map->IsFrozen(1)) << "the rows were written and published when the thaw wrote them; the failure is in the settle";
     ExpectFailStopped();
     Restart();
     EXPECT_FALSE(map->IsFrozen(1));
@@ -678,6 +694,164 @@ TEST_F(FrozenFileTest, ATornDataWriteIsRedoneFromTheJournal) {
     Restart();
     EXPECT_FALSE(map->IsFrozen(1));
     EXPECT_EQ(ReadAllRaw(), snapshot) << "a torn raw-row write is redone";
+}
+
+TEST_F(FrozenFileTest, AJournalOfSeveralThawRecordsIsRedoneInOrder) {
+    const std::string a = CrashedThawRecord(1), b = CrashedThawRecord(2);
+    ASSERT_NE(a, b);
+    ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
+    ASSERT_EQ(FreezeBlock(fd, *map, 2), FreezeResult::kFrozen);
+    WriteJournalBytes(a + b);
+    const RecoveryResult result = RestartWithoutCheck();
+    EXPECT_TRUE(result.ok);
+    EXPECT_TRUE(result.recovered);
+    EXPECT_FALSE(map->IsFrozen(1));
+    EXPECT_FALSE(map->IsFrozen(2));
+    EXPECT_EQ(ReadAllRaw(), snapshot);
+    EXPECT_EQ(fs::file_size(JournalFile()), 0u);
+}
+
+TEST_F(FrozenFileTest, ATornRecordBehindWholeOnesIsDroppedAndTheWholeOnesAreRedone) {
+    const std::string a = CrashedThawRecord(1), b = CrashedThawRecord(2);
+    for (const size_t cut : {size_t{1}, size_t{20}, size_t{39}, size_t{40}, size_t{41}, b.size() / 2, b.size() - 1}) {
+        ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen) << cut;
+        ASSERT_EQ(FreezeBlock(fd, *map, 2), FreezeResult::kFrozen) << cut;
+        WriteJournalBytes(a + b.substr(0, cut));
+        const RecoveryResult result = RestartWithoutCheck();
+        EXPECT_TRUE(result.ok) << cut;
+        EXPECT_TRUE(result.recovered) << cut;
+        EXPECT_FALSE(map->IsFrozen(1)) << "the whole record is redone: " << cut;
+        EXPECT_TRUE(map->IsFrozen(2)) << "the torn one never happened: " << cut;
+        EXPECT_EQ(ReadAllRaw(), snapshot) << cut;
+        EXPECT_EQ(fs::file_size(JournalFile()), 0u) << cut;
+        ASSERT_TRUE(ThawBlock(fd, *map, 2)) << cut;   // back to raw for the next cut
+    }
+}
+
+TEST_F(FrozenFileTest, ARecordWithABadChecksumInTheMiddleOfTheJournalIsKeptAndFailsTheFile) {
+    const std::string a = CrashedThawRecord(1), b = CrashedThawRecord(2);
+    std::string damaged = b;
+    damaged[damaged.size() / 2] = static_cast<char>(damaged[damaged.size() / 2] ^ 0x5a);
+    ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
+    ASSERT_EQ(FreezeBlock(fd, *map, 2), FreezeResult::kFrozen);
+    const std::string journal = a + damaged + a;
+    WriteJournalBytes(journal);
+    const RecoveryResult result = RestartWithoutCheck();
+    EXPECT_FALSE(result.ok);
+    EXPECT_TRUE(map->failed());
+    EXPECT_EQ(JournalBytes(), journal) << "kept for a person to look at";
+    EXPECT_TRUE(map->IsFrozen(1)) << "nothing was redone";
+}
+
+TEST_F(FrozenFileTest, AThawLeavesItsRecordLiveUntilItIsSettled) {
+    ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
+    ASSERT_EQ(FreezeBlock(fd, *map, 2), FreezeResult::kFrozen);
+    std::map<FaultPoint, int> calls;
+    SetFaultHookForTests([&](FaultPoint point) { ++calls[point]; return false; });
+    const std::array<uint64_t, 2> blocks{1, 2};
+    EXPECT_TRUE(ThawBlocks(fd, *map, blocks));
+    EXPECT_EQ(calls[FaultPoint::kDataSync], 0);
+    EXPECT_EQ(calls[FaultPoint::kJournalClear], 0);
+    EXPECT_EQ(map->PendingThaws(), 2u);
+    EXPECT_GT(fs::file_size(JournalFile()), 0u);
+    EXPECT_FALSE(map->IsFrozen(1));
+    EXPECT_FALSE(map->IsFrozen(2));
+    EXPECT_EQ(ReadAll(), snapshot) << "the rows are in the file";
+    EXPECT_TRUE(FreezeMap::FrzExists(path)) << "its removal belongs to the settle";
+    std::vector<std::string> pending;
+    FreezeRegistry::Instance().PendingThawPaths(pending);
+    EXPECT_EQ(pending, std::vector<std::string>{path});
+    EXPECT_EQ(SettlePendingThaws(path), SettleResult::kSettled);
+    SetFaultHookForTests({});
+    EXPECT_EQ(calls[FaultPoint::kDataSync], 1);
+    EXPECT_EQ(calls[FaultPoint::kJournalClear], 1);
+    EXPECT_EQ(map->PendingThaws(), 0u);
+    EXPECT_EQ(fs::file_size(JournalFile()), 0u);
+    EXPECT_FALSE(FreezeMap::FrzExists(path));
+    EXPECT_EQ(SettlePendingThaws(path), SettleResult::kNothing);
+    pending.clear();
+    FreezeRegistry::Instance().PendingThawPaths(pending);
+    EXPECT_TRUE(pending.empty());
+}
+
+TEST_F(FrozenFileTest, ThawsAppendTheirRecordsAndARestartRedoesAllOfThem) {
+    for (const uint64_t block : {1u, 2u, 4u}) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
+    const std::array<uint64_t, 1> one{1}, two{2};
+    ASSERT_TRUE(ThawBlocks(fd, *map, one));
+    const uintmax_t after_first = fs::file_size(JournalFile());
+    ASSERT_TRUE(ThawBlocks(fd, *map, two));
+    EXPECT_GT(fs::file_size(JournalFile()), after_first) << "the second record is appended, not written over the first";
+    EXPECT_EQ(map->PendingThaws(), 2u);
+    Restart();   // a crash: nothing was settled
+    EXPECT_FALSE(map->IsFrozen(1));
+    EXPECT_FALSE(map->IsFrozen(2));
+    EXPECT_TRUE(map->IsFrozen(4));
+    EXPECT_EQ(ReadAllRaw(), snapshot);
+    EXPECT_EQ(fs::file_size(JournalFile()), 0u);
+}
+
+TEST_F(FrozenFileTest, AFreezeSettlesThePendingThawsFirst) {
+    ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
+    const std::array<uint64_t, 1> one{1};
+    ASSERT_TRUE(ThawBlocks(fd, *map, one));
+    ASSERT_EQ(map->PendingThaws(), 1u);
+    ASSERT_EQ(FreezeBlock(fd, *map, 2), FreezeResult::kFrozen);
+    EXPECT_FALSE(map->failed());
+    EXPECT_EQ(map->PendingThaws(), 0u);
+    EXPECT_EQ(fs::file_size(JournalFile()), 0u);
+    EXPECT_FALSE(map->IsFrozen(1));
+    EXPECT_TRUE(map->IsFrozen(2));
+    Restart();
+    EXPECT_FALSE(map->IsFrozen(1));
+    EXPECT_TRUE(map->IsFrozen(2));
+    EXPECT_EQ(ReadAllRaw(), snapshot);
+}
+
+TEST_F(FrozenFileTest, AMapWithPendingThawsIsNotReplacedByAnotherLayout) {
+    ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
+    const std::array<uint64_t, 1> one{1};
+    ASSERT_TRUE(ThawBlocks(fd, *map, one));
+    EXPECT_EQ(FreezeRegistry::Instance().GetOrCreate(path, ROW_LENGTH, rows + 100), map);
+    EXPECT_EQ(SettlePendingThaws(path), SettleResult::kSettled);
+    EXPECT_NE(FreezeRegistry::Instance().GetOrCreate(path, ROW_LENGTH, rows + 100), map);
+}
+
+TEST_F(FrozenFileTest, TheCheckpointCycleSettlesBeforeItMayTrimAndAWriteAfterTheThawSurvivesARestart) {
+    ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
+    const std::array<uint64_t, 1> one{1};
+    ASSERT_TRUE(ThawBlocks(fd, *map, one));
+    const char marker = 0x7e;   // a "later write" into the thawed block
+    ASSERT_EQ(pwrite(fd, &marker, 1, static_cast<off_t>(Geometry::For(ROW_LENGTH).ByteOffset(1) + 3 * ROW_LENGTH + 1)), 1);
+    ASSERT_TRUE(walring::Checkpointer::Instance().RunCycle());
+    EXPECT_EQ(map->PendingThaws(), 0u);
+    EXPECT_EQ(fs::file_size(JournalFile()), 0u);
+    const std::string written = ReadAll();
+    ASSERT_NE(written, snapshot);
+    Restart();
+    EXPECT_EQ(ReadAll(), written) << "no live record is left to redo over the later write";
+}
+
+TEST_F(FrozenFileTest, ACycleWhoseSettleFailsDoesNotAdvanceAndFailsTheFile) {
+    ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
+    const std::array<uint64_t, 1> one{1};
+    ASSERT_TRUE(ThawBlocks(fd, *map, one));
+    SetFaultHookForTests([](FaultPoint point) { return point == FaultPoint::kJournalClear; });
+    EXPECT_FALSE(walring::Checkpointer::Instance().RunCycle());
+    SetFaultHookForTests({});
+    ExpectFailStopped();
+    Restart();
+    EXPECT_FALSE(map->IsFrozen(1));
+    EXPECT_EQ(ReadAllRaw(), snapshot);
+}
+
+TEST_F(FrozenFileTest, ASyncOfTheFileForAReplayOrADirectWriteSettlesItsThawsFirst) {
+    ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
+    const std::array<uint64_t, 1> one{1};
+    ASSERT_TRUE(ThawBlocks(fd, *map, one));
+    ASSERT_EQ(map->PendingThaws(), 1u);
+    EXPECT_TRUE(walring::Checkpointer::Instance().SyncPathsForReplay({path}));
+    EXPECT_EQ(map->PendingThaws(), 0u);
+    EXPECT_EQ(fs::file_size(JournalFile()), 0u);
 }
 
 TEST_F(FrozenFileTest, ATornJournalRecordIsIgnoredAndTheBlockStaysAsItWas) {
@@ -830,15 +1004,15 @@ TEST_F(FrozenFileTest, AThawThatFailsAfterItsJournalRestoresTheImageOrFailsTheFi
     EXPECT_TRUE(map->IsFrozen(1));
     EXPECT_EQ(ReadAllRaw(), snapshot);
 
-    // Every other failure after the journal: the file fails, the map still says frozen (SetRaw only after the journal is cleared), a restart
-    // completes the thaw.
+    // Every other failure after the journal: the file fails, a restart completes the thaw. The map says raw once the rows are written (the settle,
+    // which is where a data sync or a journal clear fails, comes after); it still says frozen where the thaw itself failed to put its rows or the image.
     for (const FaultPoint point : {FaultPoint::kRestoreWrite, FaultPoint::kDataSync, FaultPoint::kJournalClear, FaultPoint::kJournalSync}) {
         FreshFile();
         ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
         SetFaultHookForTests([point](FaultPoint p) { return p == point || (point == FaultPoint::kRestoreWrite && p == FaultPoint::kDataWrite); });
         EXPECT_FALSE(ThawBlock(fd, *map, 1)) << "point " << static_cast<int>(point);
         SetFaultHookForTests({});
-        EXPECT_TRUE(map->IsFrozen(1)) << "point " << static_cast<int>(point);
+        EXPECT_EQ(map->IsFrozen(1), point == FaultPoint::kRestoreWrite || point == FaultPoint::kJournalSync) << "point " << static_cast<int>(point);
         ExpectFailStopped();
         Restart();
         EXPECT_EQ(ReadAllRaw(), snapshot) << "point " << static_cast<int>(point);
@@ -2312,9 +2486,14 @@ TEST_F(FrozenFileTest, AThawOfSeveralBlocksUsesOneJournalRecordAndOneDataSync) {
     });
     const std::array<uint64_t, 4> blocks{1, 2, 3, 9};   // 3 is raw already: left out of the record
     EXPECT_TRUE(ThawBlocks(fd, *map, blocks));
-    SetStepHookForTests({});
     EXPECT_EQ(records, 1);
+    EXPECT_EQ(synced, 0) << "the data sync is left to the settle";
+    EXPECT_EQ(map->PendingThaws(), 3u);
+    EXPECT_GT(fs::file_size(JournalFile()), 0u);
+    EXPECT_EQ(SettlePendingThaws(path), SettleResult::kSettled);
+    SetStepHookForTests({});
     EXPECT_EQ(synced, 1);
+    EXPECT_EQ(map->PendingThaws(), 0u);
     for (const uint64_t block : blocks) EXPECT_FALSE(map->IsFrozen(block));
     EXPECT_EQ(ReadAll(), snapshot);
     EXPECT_EQ(fs::file_size(JournalFile()), 0u);
@@ -2333,7 +2512,7 @@ TEST_F(FrozenFileTest, AThawBatchCrashedAtAnyStepIsRecoveredToTheSameRows) {
         for (const uint64_t block : blocks) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
         int seen = 0;
         SetStepHookForTests([&](Step step) { if (step == crash_at && ++seen == nth) throw CrashInjected{}; });
-        EXPECT_THROW((void)ThawBlocks(fd, *map, blocks), CrashInjected);
+        EXPECT_THROW({ (void)ThawBlocks(fd, *map, blocks); (void)SettlePendingThaws(path); }, CrashInjected);   // kDataSynced and kMapSaved are in the settle
         SetStepHookForTests({});
         EXPECT_FALSE(map->failed()) << "a crash runs no fail-stop code";
         Restart();
@@ -2375,7 +2554,8 @@ TEST_F(FrozenFileTest, AThawBatchWhoseDataSyncFailsIsFailStoppedAndRedoneAtResta
     const std::array<uint64_t, 2> blocks{1, 2};
     for (const uint64_t block : blocks) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
     SetFaultHookForTests([](FaultPoint point) { return point == FaultPoint::kDataSync; });
-    EXPECT_FALSE(ThawBlocks(fd, *map, blocks));
+    EXPECT_TRUE(ThawBlocks(fd, *map, blocks)) << "its own flush is the journal record";
+    EXPECT_EQ(SettlePendingThaws(path), SettleResult::kFailed);
     SetFaultHookForTests({});
     ExpectFailStopped();
     Restart();

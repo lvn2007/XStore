@@ -62,7 +62,8 @@ def server_log_summary():
     text = ssh(SERVER, "cat %s/server.log" % W).stdout
     errors = [l for l in text.splitlines() if re.search(r"\[(error|critical)\]", l, re.I)]   # the server writes [ERROR]
     return len(re.findall(r"Redid an interrupted freeze", text)), len(re.findall(r"Redid an interrupted thaw", text)), \
-        len(re.findall(r"Discarded a torn journal", text)), errors, len(re.findall(r"Redid an interrupted thaw of (?:[2-9]|\d\d+) block", text))
+        len(re.findall(r"Discarded a torn journal", text)), errors, len(re.findall(r"Redid an interrupted thaw of (?:[2-9]|\d\d+) block", text)), \
+        len(re.findall(r"Redid an interrupted thaw of \d+ block\(s\) in (?:[2-9]|\d\d+) record", text))
 
 
 def verify(cut_ms):
@@ -81,10 +82,11 @@ def check_state(tag, image, cut_ms, totals):
     else:
         rc, text = verify(cut_ms)
         stop_server()   # first, so the log is complete when read
-        redo_freeze, redo_thaw, torn, errors, multi = server_log_summary()
+        redo_freeze, redo_thaw, torn, errors, multi, multi_record = server_log_summary()
         totals["redo_freeze"] += redo_freeze
         totals["redo_thaw"] += redo_thaw
         totals["thaw_batch_redo"] += multi
+        totals["multi_record_redo"] += multi_record
         totals["torn"] += torn
         bad = rc != 0 or bool(errors)
         log("%s %s %s redo=%d/%d torn=%d errors=%d%s" % (tag, fsck[0] if fsck else "fsck=?", text, redo_freeze, redo_thaw, torn, len(errors),
@@ -137,7 +139,7 @@ def upload():
 def main():
     os.makedirs(OUT, exist_ok=True)
     assert foreign() == 0, "server host not idle"
-    totals = {"redo_freeze": 0, "redo_thaw": 0, "thaw_batch_redo": 0, "torn": 0}
+    totals = {"redo_freeze": 0, "redo_thaw": 0, "thaw_batch_redo": 0, "multi_record_redo": 0, "torn": 0}
     upload()
     try:
         ssh(SERVER, CTL + "teardown")
@@ -182,11 +184,11 @@ def main():
                 if not (p["k"] == 0 and state == "B"):
                     ssh(SERVER, "rm -f %s" % p[state])
         # negative control: the earliest state against every ack of the run must fail, else the check cannot fail
-        control = check_state("%s NEGCTL" % VARIANT, replayed[0]["B"], 0, {"redo_freeze": 0, "redo_thaw": 0, "thaw_batch_redo": 0, "torn": 0})
+        control = check_state("%s NEGCTL" % VARIANT, replayed[0]["B"], 0, {"redo_freeze": 0, "redo_thaw": 0, "thaw_batch_redo": 0, "multi_record_redo": 0, "torn": 0})
         # cuts with many unflushed writes: a batch's images on their way to the disk (the C states keep a random half of them)
         batch_cuts = sum(1 for p in replayed if p.get("window", 0) >= 8)
-        log("SUMMARY variant=%s states=%d failed=%d by_kind=%s redo_freeze=%d redo_thaw=%d thaw_batch_redo=%d torn=%d negative_control=%s batch_cuts=%d" % (
-            VARIANT, states, sum(failed.values()), json.dumps(failed), totals["redo_freeze"], totals["redo_thaw"], totals["thaw_batch_redo"], totals["torn"],
+        log("SUMMARY variant=%s states=%d failed=%d by_kind=%s redo_freeze=%d redo_thaw=%d thaw_batch_redo=%d multi_record_redo=%d torn=%d negative_control=%s batch_cuts=%d" % (
+            VARIANT, states, sum(failed.values()), json.dumps(failed), totals["redo_freeze"], totals["redo_thaw"], totals["thaw_batch_redo"], totals["multi_record_redo"], totals["torn"],
             "fails-as-it-must" if control else "PASSED-SO-THE-CHECK-IS-BROKEN", batch_cuts))
     finally:
         stop_server()

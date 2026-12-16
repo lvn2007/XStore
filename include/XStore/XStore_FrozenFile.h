@@ -103,13 +103,20 @@ void FreezeBlocks(int fd, FreezeMap &map, std::span<FreezeItem> items, const Opt
 void SaveAfterRun(FreezeMap &map);
 // Blocks encoded with the choices FreezeDatabase remembers for this database (upper-case name); 0 when it remembers none.
 [[nodiscard]] uint32_t BlocksRememberedForTests(const std::string &db_name);
-// Writes the block's raw rows back (zero pages stay holes). True also when the block was already raw. False: not thawed (a damaged image, an I/O
+// Writes the block's raw rows back (zero pages stay holes) and settles it (see ThawBlocks). True also when the block was already raw. False: not thawed (a damaged image, an I/O
 // error, a failed file, or a retired map: callers that must tell the last one apart test map.retired() after a false return).
 // FreezeBlocks and ThawBlock throw std::bad_alloc only while no whole journal record exists (nothing was changed). Out of memory after that is
 // D1 fail-stop: the file failed and the checkpointer poisoned under the block's lock, then kError / false.
 [[nodiscard]] bool ThawBlock(int fd, FreezeMap &map, uint64_t block);
+// Settles the thaws whose journal records are still live (ThawBlocks leaves them to it): syncs the data file, durably removes the .frz and clears the
+// journal. kNothing: the file has none (or no map, or the map is retired or failed). kFailed: fail-stopped (the checkpointer is poisoned, the journal kept).
+// Called by the checkpointer before it syncs a file (walring::SettleThawsOf), by a freeze before its record, and by ThawBlock. Takes the map's op_mutex.
+enum class SettleResult { kNothing, kSettled, kFailed };
+[[nodiscard]] SettleResult SettlePendingThaws(const std::string &data_path);
 // ThawBlock for several blocks of one year file under one journal record: ascending, no block twice, at most FREEZE_BATCH_BLOCKS (more:
 // std::invalid_argument). True only when every listed block is raw on return; a damaged or unreadable one stays frozen and the others are thawed.
+// The journal record is the only flush: the rows are written and published raw, but the record stays live (FreezeMap::PendingThaws) until
+// SettlePendingThaws, so a caller that needs the thaw complete on disk calls that (ThawBlock does).
 [[nodiscard]] bool ThawBlocks(int fd, FreezeMap &map, std::span<const uint64_t> blocks);
 
 // pwrite of a block's raw rows that leaves whole pages of zeros as holes (the owner's rule: year files stay sparse).

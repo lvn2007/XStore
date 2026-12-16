@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -147,7 +148,9 @@ void PunchZeroPages(int fd, uint64_t offset, const char *bytes, size_t length) {
     }
 }
 
-// ---- the journal: one record, rewritten for every operation ----
+// ---- the journal: records one after the other ----
+// A freeze writes one record into an empty journal. A thaw appends its record after the live ones (the thaws still waiting for SettlePendingThaws), so the
+// file is a sequence of whole records, optionally followed by a torn one that was never acknowledged.
 
 constexpr uint32_t JOURNAL_MAGIC = 0x334A5246;   // 'FRJ3'
 constexpr uint32_t JOURNAL_MAX_BLOCKS = 64;      // what the reader accepts, whatever the writer's batch size is
@@ -209,18 +212,22 @@ struct JournalRecord {
 // kTorn: the content is not a whole record (size or checksum): safe to discard. kReadError: the content could not be read, and kTooLong: counts or
 // lengths no record of this file has (nothing is allocated for it): NOT safe to discard (it may be the only copy of a block's rows).
 enum class JournalState { kEmpty, kTorn, kRecord, kReadError, kTooLong };
-JournalState ReadRecord(int fd, uint64_t size, uint64_t max_block, JournalRecord &record) {
-    if (size == 0) return JournalState::kEmpty;
+// The record at `offset` of a journal of `size` bytes. *consumed (when given): its whole length once the header says one that fits the file, also for a
+// record whose checksum fails (so that the caller can tell a torn last record from damage in the middle).
+JournalState ReadRecord(int fd, uint64_t size, uint64_t max_block, JournalRecord &record, uint64_t offset = 0, uint64_t *consumed = nullptr) {
+    if (size <= offset) return JournalState::kEmpty;
     JournalHeader header;
-    if (size < sizeof header) return JournalState::kTorn;
-    if (!PreadAll(fd, reinterpret_cast<char *>(&header), sizeof header, 0)) return JournalState::kReadError;
-    // The length must match the file exactly (`size - 40`, never `40 + length`, which can wrap) and fit its blocks before anything is allocated.
-    if (header.magic != JOURNAL_MAGIC || (header.kind != 1 && header.kind != 2) || size - sizeof header != header.length) return JournalState::kTorn;
+    const uint64_t available = size - offset;
+    if (available < sizeof header) return JournalState::kTorn;
+    if (!PreadAll(fd, reinterpret_cast<char *>(&header), sizeof header, offset)) return JournalState::kReadError;
+    // The length must fit the file (`available - 40`, never `40 + length`, which can wrap) and its blocks before anything is allocated.
+    if (header.magic != JOURNAL_MAGIC || (header.kind != 1 && header.kind != 2) || available - sizeof header < header.length) return JournalState::kTorn;
     if (header.count == 0 || header.count > JOURNAL_MAX_BLOCKS || header.length > header.count * (sizeof(JournalEntry) + max_block)) {
         return JournalState::kTooLong;
     }
+    if (consumed != nullptr) *consumed = sizeof header + header.length;
     record.bytes.assign(static_cast<size_t>(header.length), '\0');
-    if (!PreadAll(fd, record.bytes.data(), record.bytes.size(), sizeof header)) return JournalState::kReadError;
+    if (!PreadAll(fd, record.bytes.data(), record.bytes.size(), offset + sizeof header)) return JournalState::kReadError;
     if (Crc32cFinal(Crc32cUpdate(JournalCrcStart(header), record.bytes.data(), record.bytes.size())) != header.crc) return JournalState::kTorn;
     const std::string_view payload(record.bytes);
     size_t at = header.count * sizeof(JournalEntry);
@@ -240,14 +247,45 @@ JournalState ReadRecord(int fd, uint64_t size, uint64_t max_block, JournalRecord
     return JournalState::kRecord;
 }
 
-JournalState JournalRead(const FreezeMap &map, JournalRecord &record) {
+// Every record of the journal, in order. The state of the first one decides as for a single record (kEmpty, kTorn: nothing to redo, kReadError, kTooLong:
+// not safe to discard). After a whole record, whatever is not a whole record is a torn tail (*torn_tail): its thaw was never acknowledged and its data
+// never written, so it is dropped. Not a tail, so kTooLong (kept, the file fails): a record whose checksum fails and that is followed by a whole one.
+JournalState ReadRecords(int fd, uint64_t size, uint64_t max_block, std::vector<std::unique_ptr<JournalRecord>> &records, bool *torn_tail) {
+    records.clear();
+    if (torn_tail != nullptr) *torn_tail = false;
+    if (size == 0) return JournalState::kEmpty;
+    uint64_t offset = 0;
+    while (offset < size) {
+        auto record = std::make_unique<JournalRecord>();
+        uint64_t consumed = 0;
+        const JournalState state = ReadRecord(fd, size, max_block, *record, offset, &consumed);
+        if (state == JournalState::kRecord) {
+            offset += consumed;
+            records.push_back(std::move(record));
+            continue;
+        }
+        if (records.empty()) return state;   // the first record: as a single one
+        if (state == JournalState::kTorn) {
+            if (consumed != 0 && offset + consumed < size) {   // complete by its length, wrong checksum, and bytes follow: damage unless they are garbage too
+                JournalRecord next;
+                if (ReadRecord(fd, size, max_block, next, offset + consumed) == JournalState::kRecord) return JournalState::kTooLong;
+            }
+            if (torn_tail != nullptr) *torn_tail = true;
+            return JournalState::kRecord;
+        }
+        return state;
+    }
+    return JournalState::kRecord;
+}
+
+JournalState JournalRead(const FreezeMap &map, std::vector<std::unique_ptr<JournalRecord>> &records, bool &torn_tail) {
     if (Fail(FaultPoint::kJournalRead)) return JournalState::kReadError;
     const int fd = open(JournalPath(map.data_path()).c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return errno == ENOENT ? JournalState::kEmpty : JournalState::kReadError;
     struct stat st {};
     JournalState state = JournalState::kReadError;
     try {
-        if (fstat(fd, &st) == 0) state = ReadRecord(fd, static_cast<uint64_t>(st.st_size), MaxBlockBytes(map), record);
+        if (fstat(fd, &st) == 0) state = ReadRecords(fd, static_cast<uint64_t>(st.st_size), MaxBlockBytes(map), records, &torn_tail);
     } catch (const std::bad_alloc &) {
         errno = ENOMEM;
     }
@@ -262,7 +300,9 @@ JournalState JournalRead(const FreezeMap &map, JournalRecord &record) {
 // fail-stops (writers let into the block could be overwritten by its redo). kLiveRecord: the journal already holds a record that was never redone
 // (or cannot be read): it is left exactly as it is and the caller fail-stops.
 enum class JournalWriteResult { kOk, kNotWritten, kSyncFailed, kLiveRecord };
-JournalWriteResult JournalWrite(const FreezeMap &map, Kind kind, std::span<const JournalBlock> blocks) {
+// append_at: where the record goes. 0: the journal must be empty (or hold only a torn leftover); more: the end of the live thaw records, and the file is
+// exactly that long. *end (when given): the end of the written record.
+JournalWriteResult JournalWrite(const FreezeMap &map, Kind kind, std::span<const JournalBlock> blocks, uint64_t append_at = 0, uint64_t *end = nullptr) {
     (void)walring::Checkpointer::Instance();   // constructed (its first use allocates) before a fail-stop could need it
     // Built before the file is touched: nothing allocates once a whole record is on disk.
     const std::string path = JournalPath(map.data_path());
@@ -285,7 +325,9 @@ JournalWriteResult JournalWrite(const FreezeMap &map, Kind kind, std::span<const
     try {
         struct stat st {};
         if (fstat(fd, &st) != 0) return finish(JournalWriteResult::kLiveRecord);
-        if (st.st_size != 0) {   // normally empty: one fstat is all the common case pays
+        if (append_at != 0) {   // after the live records: the file must be exactly as long as they are
+            if (static_cast<uint64_t>(st.st_size) != append_at) return finish(JournalWriteResult::kLiveRecord);
+        } else if (st.st_size != 0) {   // normally empty: one fstat is all the common case pays
             no_memory = JournalWriteResult::kLiveRecord;
             JournalRecord old;
             const JournalState state = Fail(FaultPoint::kJournalRead) ? JournalState::kReadError
@@ -309,19 +351,20 @@ JournalWriteResult JournalWrite(const FreezeMap &map, Kind kind, std::span<const
         uint32_t crc = Crc32cUpdate(JournalCrcStart(header), entries.data(), table);
         for (const JournalBlock &b : blocks) crc = Crc32cUpdate(crc, b.bytes.data(), b.bytes.size());
         header.crc = Crc32cFinal(crc);
-        bool written = PwriteAll(fd, reinterpret_cast<const char *>(&header), sizeof header, 0) && !Fail(FaultPoint::kJournalWrite) &&
-                       PwriteAll(fd, reinterpret_cast<const char *>(entries.data()), table, sizeof header);
-        uint64_t at = sizeof header + table;
+        bool written = PwriteAll(fd, reinterpret_cast<const char *>(&header), sizeof header, append_at) && !Fail(FaultPoint::kJournalWrite) &&
+                       PwriteAll(fd, reinterpret_cast<const char *>(entries.data()), table, append_at + sizeof header);
+        uint64_t at = append_at + sizeof header + table;
         for (const JournalBlock &b : blocks) {
             written = written && PwriteAll(fd, b.bytes.data(), b.bytes.size(), at);
             at += b.bytes.size();
         }
         if (!written) {
             const int err = errno;
-            if (ftruncate(fd, 0) != 0) {}   // best effort: a torn leftover is harmless (it reads as torn), this only tidies it
+            if (ftruncate(fd, static_cast<off_t>(append_at)) != 0) {}   // best effort: a torn leftover is harmless (it reads as torn), this only tidies it
             errno = err;
             return finish(JournalWriteResult::kNotWritten);
         }
+        if (end != nullptr) *end = at;
         no_memory = JournalWriteResult::kSyncFailed;   // the record is whole
         if (Fail(FaultPoint::kJournalSync) || fdatasync(fd) != 0) return finish(JournalWriteResult::kSyncFailed);
         finish(JournalWriteResult::kOk);
@@ -490,6 +533,30 @@ bool Commit(FreezeMap &map, Kind kind, std::span<const JournalBlock> blocks) {
         for (const JournalBlock &b : blocks) map.SetRaw(b.block, b.sequence);
     }
     return true;
+}
+
+// The deferred half of the thaws whose journal records are live (FreezeMap::PendingThaws): their raw rows are synced, the .frz is durably gone, and
+// the journal is cleared. The three have the order of a thaw that did them itself (Commit): a clear that came first could let a crash redo nothing
+// over rows that are not on disk, and a .frz that survived the clear would read raw rows as an image. op_mutex held. False: fail-stopped.
+// Why a thaw may leave this to the checkpointer: no WAL record that wrote into a thawed block is trimmed (and no direct write is acknowledged) before
+// the checkpointer or the direct path has settled the file (walring::SettleThawsOf), so a restart that redoes the records replays those writes after.
+bool SettleLocked(FreezeMap &map) {
+    if (map.PendingThaws() == 0) return true;
+    try {   // D1: the records are live, so running out of memory here fails the file (and poisons the checkpointer), as in every step after a record
+        if (Fail(FaultPoint::kDataSync) || !walring::Checkpointer::Instance().SyncDataFileOnce(map.data_path())) {
+            FailStop(map, FreezeMap::NO_BLOCK, "thaw data sync", errno);
+            return false;
+        }
+        Reached(Step::kDataSynced);
+        if (!RemoveFrzForCommit(map, FreezeMap::NO_BLOCK)) return false;
+        Reached(Step::kMapSaved);
+        if (!ClearOrFailStop(map, FreezeMap::NO_BLOCK, "thaw journal clear")) return false;
+        map.ClearPendingThaws();
+        return true;
+    } catch (const std::bad_alloc &) {
+        FailStop(map, FreezeMap::NO_BLOCK, "thaw settle (out of memory)", ENOMEM);
+        return false;
+    }
 }
 
 // F4: every reader of a damaged block lands here: counted, and at most one line a minute for the whole process.
@@ -717,6 +784,7 @@ void CommitBatch(int fd, FreezeMap &map, std::span<Prepared> batch, const Option
     };
 
     if (!map.EnsureMarker()) return finish(0, count, FreezeResult::kError);   // F2: before anything frozen reaches the disk
+    if (!SettleLocked(map)) return finish(0, count, FreezeResult::kError);   // thaws still waiting for the checkpointer: the journal takes one freeze record, alone
     const JournalWriteResult journaled = JournalWrite(map, Kind::kFreeze, record);   // throws only with no whole record
     // D1: from here a record may be live. Running out of memory must fail the file while the blocks' lock is still held (hence a handler in here,
     // not a function-try-block): otherwise writers are let into a block whose journal record the next start redoes over their rows. Only
@@ -810,8 +878,18 @@ FreezeResult FreezeBlock(int fd, FreezeMap &map, uint64_t block, const Options &
     return item.result;
 }
 
-bool ThawBlock(int fd, FreezeMap &map, uint64_t block) { return ThawBlocks(fd, map, {&block, 1}); }
+bool ThawBlock(int fd, FreezeMap &map, uint64_t block) {
+    const bool thawed = ThawBlocks(fd, map, {&block, 1});
+    // The operator's thaw is complete when it returns: what ThawBlocks left to the checkpointer is settled here.
+    if (map.PendingThaws() != 0) {
+        std::lock_guard op(map.op_mutex());
+        if (!map.retired() && !map.failed() && !SettleLocked(map)) return false;
+    }
+    return thawed;
+}
 
+// One journal record (one flush) is all a thaw waits for: the rows are written and published raw, and the record stays live until SettlePendingThaws
+// (the checkpointer, a freeze, the operator's ThawBlock, or the limit THAW_PENDING_MAX_BLOCKS) syncs the data and clears the journal.
 bool ThawBlocks(int fd, FreezeMap &map, std::span<const uint64_t> blocks) {
     if (blocks.size() > XStoreTunables::FREEZE_BATCH_BLOCKS) throw std::invalid_argument("ThawBlocks: more blocks than a batch holds");
     if (blocks.empty()) return true;
@@ -846,7 +924,10 @@ bool ThawBlocks(int fd, FreezeMap &map, std::span<const uint64_t> blocks) {
     const std::span<const JournalBlock> record(entries.data(), count);
     const uint64_t first = record.front().block;
     if (!map.EnsureMarker()) return false;   // F2 (a post-journal Save then never has to create it)
-    const JournalWriteResult journaled = JournalWrite(map, Kind::kThaw, record);   // throws only with no whole record
+    // Too many waiting: settle them first (the journal and the record sizes in recovery stay bounded). A failure of it is a fail-stop.
+    if (map.PendingThaws() + count > XStoreTunables::THAW_PENDING_MAX_BLOCKS && !SettleLocked(map)) return false;
+    uint64_t journal_end = 0;
+    const JournalWriteResult journaled = JournalWrite(map, Kind::kThaw, record, map.journal_end(), &journal_end);   // throws only with no whole record
     try {   // D1, as in FreezeBlock
         switch (journaled) {
             case JournalWriteResult::kOk: break;
@@ -854,39 +935,45 @@ bool ThawBlocks(int fd, FreezeMap &map, std::span<const uint64_t> blocks) {
             case JournalWriteResult::kSyncFailed: FailStop(map, first, "thaw journal sync", errno); return false;
             case JournalWriteResult::kLiveRecord: FailStop(map, first, "thaw journal (a live record was never redone)", EEXIST); return false;
         }
+        map.AddPendingThaws(journal_end, static_cast<uint32_t>(count));
         Reached(Step::kJournalWritten);
         const auto punch = [&](size_t n) {
             for (size_t i = 0; i < n; ++i) PunchThawZeros(fd, g, record[i].block, record[i].bytes, held[i].image.size());
+        };
+        const auto publish = [&](size_t n) {
+            for (size_t i = 0; i < n; ++i) map.SetRaw(record[i].block, record[i].sequence);
         };
         for (size_t k = 0; k < count; ++k) {
             const uint64_t block = record[k].block;
             const Applied applied = WriteThawRows(fd, g, block, record[k].bytes, held[k].image.size());
             if (applied == Applied::kOk) continue;
             if (UndoThaw(fd, g, block, held[k].image)) {
-                // The blocks before k are whole and the undo's sync covers them: commit them. The blocks behind k were not touched.
-                if (k == 0) {
-                    ClearOrFailStop(map, block, "thaw journal clear");
-                } else {
-                    punch(k);
-                    static_cast<void>(Commit(map, Kind::kThaw, record.first(k)));
-                }
+                // The blocks before k are whole and the undo's sync covers them: settle the journal (its records, this one included, are done with) and
+                // publish them. The blocks behind k were not touched.
+                if (!SettleLocked(map)) return false;
+                punch(k);
+                publish(k);
                 return false;
             }
             // The map still says frozen: a block that is now partly raw decodes as damaged, its rows read absent.
             FailStop(map, block, "thaw undo", errno);
             return false;
         }
-        if (!SyncData(fd)) {   // the batch's one data sync
-            FailStop(map, first, "thaw data sync", errno);
-            return false;
-        }
-        Reached(Step::kDataSynced);
-        punch(count);
-        return Commit(map, Kind::kThaw, record) && all;
+        punch(count);   // best effort, and not synced here: a hole reads as the zeros that were there
+        publish(count);
+        return all;
     } catch (const std::bad_alloc &) {
         FailStop(map, first, "thaw (out of memory after its journal record)", ENOMEM);
         return false;
     }
+}
+
+SettleResult SettlePendingThaws(const std::string &data_path) {
+    const std::shared_ptr<FreezeMap> map = FreezeRegistry::Instance().Find(data_path);
+    if (!map || map->PendingThaws() == 0) return SettleResult::kNothing;
+    std::lock_guard op(map->op_mutex());
+    if (map->retired() || map->failed() || map->PendingThaws() == 0) return SettleResult::kNothing;
+    return SettleLocked(*map) ? SettleResult::kSettled : SettleResult::kFailed;
 }
 
 namespace {
@@ -894,8 +981,9 @@ namespace {
 // The body of RecoverFile, under the map's op mutex.
 RecoveryResult RedoJournal(int fd, FreezeMap &map) {
     RecoveryResult result;
-    JournalRecord record;
-    switch (JournalRead(map, record)) {
+    std::vector<std::unique_ptr<JournalRecord>> records;
+    bool torn_tail = false;
+    switch (JournalRead(map, records, torn_tail)) {
         case JournalState::kEmpty: return result;
         case JournalState::kTorn:
             spdlog::warn("[FREEZE] - Discarded a torn journal record of {}: the data file was not touched", map.data_path());
@@ -911,53 +999,66 @@ RecoveryResult RedoJournal(int fd, FreezeMap &map) {
             return result;
         case JournalState::kRecord: break;
     }
-    // F1 and the record's own layout: every block of the record is checked before a byte of the data file is touched (I2: a freeze image must decode).
+    if (torn_tail) spdlog::warn("[FREEZE] - Discarded a torn journal record behind {} whole one(s) of {}: its thaw was never acknowledged", records.size(), map.data_path());
+    // F1 and the records' own layout: every block of every record is checked before a byte of the data file is touched (I2: a freeze image must decode).
+    // A freeze record is always alone; the records of a journal with several are thaws.
     const Geometry &g = map.geometry();
-    const bool is_freeze = record.kind == Kind::kFreeze;
-    bool fits = record.row_length == g.row_length && record.total_rows == map.total_rows();
+    const Kind kind = records.front()->kind;
+    const bool is_freeze = kind == Kind::kFreeze;
+    bool fits = !is_freeze || records.size() == 1;
     uint64_t bad_block = FreezeMap::NO_BLOCK;
     std::string scratch;
-    for (const JournalBlock &b : record.blocks) {
-        if (!fits) break;
-        fits = b.block < map.block_count() && g.Freezable(b.block, map.total_rows()) &&
-               (is_freeze ? b.bytes.size() >= BLOCK_HEADER_BYTES && b.bytes.size() <= g.ByteLength(b.block) : b.bytes.size() == g.ByteLength(b.block));
-        if (fits && is_freeze) {
-            BlockHeader header;
-            std::memcpy(&header, b.bytes.data(), sizeof header);
-            scratch.resize(static_cast<size_t>(g.ByteLength(b.block)));
-            fits = header.row_count == g.RowCount(b.block) &&
-                   DecodeBlock(b.bytes.data(), b.bytes.size(), static_cast<uint32_t>(scratch.size()), static_cast<uint32_t>(g.RowCount(b.block)),
-                               scratch.data()) == DecodeStatus::kOk;
+    for (const auto &record_ptr : records) {
+        const JournalRecord &record = *record_ptr;
+        fits = fits && record.kind == kind && record.row_length == g.row_length && record.total_rows == map.total_rows();
+        for (const JournalBlock &b : record.blocks) {
+            if (!fits) break;
+            fits = b.block < map.block_count() && g.Freezable(b.block, map.total_rows()) &&
+                   (is_freeze ? b.bytes.size() >= BLOCK_HEADER_BYTES && b.bytes.size() <= g.ByteLength(b.block) : b.bytes.size() == g.ByteLength(b.block));
+            if (fits && is_freeze) {
+                BlockHeader header;
+                std::memcpy(&header, b.bytes.data(), sizeof header);
+                scratch.resize(static_cast<size_t>(g.ByteLength(b.block)));
+                fits = header.row_count == g.RowCount(b.block) &&
+                       DecodeBlock(b.bytes.data(), b.bytes.size(), static_cast<uint32_t>(scratch.size()), static_cast<uint32_t>(g.RowCount(b.block)),
+                                   scratch.data()) == DecodeStatus::kOk;
+            }
+            if (!fits && b.block < map.block_count()) bad_block = b.block;
         }
-        if (!fits && b.block < map.block_count()) bad_block = b.block;
+        if (!fits) break;
     }
+    std::vector<JournalBlock> all;   // the blocks of every record, in order: they point into `records`, which outlive this
+    for (const auto &record : records) all.insert(all.end(), record->blocks.begin(), record->blocks.end());
     if (!fits) {
-        spdlog::error("[FREEZE] - The journal record of {} ({} block(s) from block {}, layout {} x {}) does not belong to the file; it is kept",
-                      map.data_path(), record.blocks.size(), record.blocks.front().block, record.row_length, record.total_rows);
+        spdlog::error("[FREEZE] - The journal of {} ({} record(s), {} block(s) from block {}, layout {} x {}) does not belong to the file; it is kept",
+                      map.data_path(), records.size(), all.size(), all.front().block, records.front()->row_length, records.front()->total_rows);
         FailStop(map, bad_block, "journal recovery check", EINVAL);
         result.ok = false;
         return result;
     }
     bool applied = true;
-    for (const JournalBlock &b : record.blocks) {
-        applied = is_freeze ? WriteImage(fd, g, b.block, b.bytes) == Applied::kOk : ApplyThaw(fd, g, b.block, b.bytes, 0) == Applied::kOk;
+    for (const JournalBlock &b : all) {
+        applied = is_freeze ? WriteImage(fd, g, b.block, b.bytes) == Applied::kOk : WriteThawRows(fd, g, b.block, b.bytes, 0) == Applied::kOk;
         if (!applied) break;
     }
-    if (applied && is_freeze) applied = SyncData(fd);
+    if (applied) applied = SyncData(fd);   // one sync for every block of every record (a journal of thaws can hold hundreds)
+    if (applied && !is_freeze) {
+        for (const JournalBlock &b : all) PunchThawZeros(fd, g, b.block, b.bytes, 0);
+    }
     if (!applied) {
         const int err = errno;
         // As in the operations: never let image bytes be read as rows. A half-applied thaw is registered over the whole block (it decodes as damaged).
-        for (const JournalBlock &b : record.blocks) {
+        for (const JournalBlock &b : all) {
             map.SetFrozen(b.block, static_cast<uint32_t>(is_freeze ? b.bytes.size() : g.ByteLength(b.block)), b.sequence);
         }
-        FailStop(map, record.blocks.front().block, "journal recovery redo", err);
+        FailStop(map, all.front().block, "journal recovery redo", err);
         result.ok = false;
         return result;
     }
     result.recovered = true;
-    result.ok = Commit(map, record.kind, record.blocks);
-    spdlog::warn("[FREEZE] - Redid an interrupted {} of {} block(s) from block {} of {}", is_freeze ? "freeze" : "thaw", record.blocks.size(),
-                 record.blocks.front().block, map.data_path());
+    result.ok = Commit(map, kind, all);
+    spdlog::warn("[FREEZE] - Redid an interrupted {} of {} block(s) in {} record(s) from block {} of {}", is_freeze ? "freeze" : "thaw", all.size(),
+                 records.size(), all.front().block, map.data_path());
     return result;
 }
 
@@ -1308,3 +1409,13 @@ bool RemoveYearFreezeFiles(const std::string &data_path) {
 
 
 }  // namespace xstore::frozen
+
+namespace walring {
+
+bool SettleThawsOf(const std::string &data_path) {
+    return xstore::frozen::SettlePendingThaws(data_path) != xstore::frozen::SettleResult::kFailed;
+}
+
+void AppendPendingThawPaths(std::vector<std::string> &out) { xstore::frozen::FreezeRegistry::Instance().PendingThawPaths(out); }
+
+}  // namespace walring

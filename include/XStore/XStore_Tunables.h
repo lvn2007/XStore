@@ -333,6 +333,7 @@ inline constexpr unsigned FREEZE_SAMPLE_EVERY = 16;            // every n-th blo
 inline constexpr unsigned FREEZE_COLUMN_SEARCH_EVERY = 64;     // every n-th block of a database searches all column encodings again
 inline constexpr uint64_t FREEZE_SCAN_SLICE_BYTES = 64ull << 20;   // a scan with chunking off still reads a frozen year in slices of this size
 inline constexpr uint64_t FREEZE_BATCH_BLOCKS = 16;                 // blocks sharing one journal record and its three flushes
+inline constexpr uint32_t THAW_PENDING_MAX_BLOCKS = 256;            // thawed blocks whose journal records may wait for the checkpointer to settle them (per file)
 
 // XStore has no declared column schema (CreateDB takes only rowLength, a
 // byte budget -- see proto/XStore.proto's CreateDB_REQ). Tracking "one zone-

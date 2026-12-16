@@ -341,7 +341,8 @@ std::shared_ptr<FreezeMap> FreezeRegistry::GetOrCreate(const std::string &data_p
     // file's size and row length do not change while it has frozen blocks, so that mismatch is a caller bug. A map whose op_mutex is held may be about
     // to freeze a block: keep it too. try_lock only, never wait: freezers hold op_mutex under a range lock, and readers take the registry under one.
     std::unique_lock op(slot->op_mutex(), std::try_to_lock);
-    if (!op.owns_lock() || slot->FrozenCount() != 0 || slot->failed()) {   // a failed map is kept too: it is what refuses the file's writers
+    // A map with pending thaws is kept like one with frozen blocks: its journal records belong to this layout and the checkpointer settles them soon.
+    if (!op.owns_lock() || slot->FrozenCount() != 0 || slot->failed() || slot->PendingThaws() != 0) {   // a failed map is kept too: it is what refuses the file's writers
         if (slot->FrozenCount() != 0) spdlog::error("[FREEZE] - {} has frozen blocks but is now asked for with another layout; the existing map is kept", data_path);
         return slot;
     }
@@ -416,6 +417,13 @@ void FreezeRegistry::KeepPrefix(const std::string &path_prefix) noexcept {
     std::unique_lock lock(mutex_);
     for (const auto &[path, map] : maps_) {
         if (path.starts_with(path_prefix)) KeepIfImages(*map);
+    }
+}
+
+void FreezeRegistry::PendingThawPaths(std::vector<std::string> &out) const {
+    std::shared_lock lock(mutex_);
+    for (const auto &[path, map] : maps_) {
+        if (map->PendingThaws() != 0 && !map->retired() && !map->failed()) out.push_back(path);
     }
 }
 
