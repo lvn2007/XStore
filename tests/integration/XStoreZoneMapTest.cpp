@@ -4,6 +4,7 @@
 #include "include/XStore/XStore_CatIdx.h"
 #include "include/XStore/XStore_Indexer.h"
 #include "include/XStore/XStore_RowScan.h"
+#include "include/XStore/XStore_SelectStats.h"
 #include "include/XStore/XStore_WireEncode.h"
 #include "include/XStore/XStore_WalRing.h"
 #include "include/XStore/XStore_WalCheckpoint.h"
@@ -3838,3 +3839,114 @@ TEST(WriterPreferredMutexTest, ReadersShareButAWaitingWriterShutsNewReadersOut) 
     reader.unlock();
     writer.join();
 }
+
+namespace {
+
+using xstore_test::CreateTestDb;
+
+// MIN and MAX bound the answer by the zone map's extremum over the exact blocks that lie wholly inside the range, so a day-long
+// range scans the one block that holds it instead of every block that beats the running best. One row per block is enough: the
+// stats of a block do not depend on how full it is.
+void InsertOne(XStore &store, const char *db, unsigned long long timestamp, double value) {
+    XStore_Proto::UnaryInsert_REP rep;
+    XStore_Proto::RowData row;
+    row.add_fielddata()->set_doubledata(value);
+    store.UnaryInsert(timestamp, row, db, &rep, XStore_Proto::SYNC);
+}
+
+constexpr unsigned long long BoundStart(uint64_t rows_per_block) { return kYear2023StartEpoch + 4 * rows_per_block; }   // block-aligned
+
+TEST_F(XStoreZoneMapTest, MinBoundScansOnlyTheBlockThatHoldsTheBound) {
+    XStore store;
+    CreateTestDb(store, "ZMAPBOUNDMIN", XStore_Proto::SECOND, 64);
+    const uint64_t rpb = RowsPerBlock(64);
+    const unsigned long long start = BoundStart(rpb);
+    for (uint64_t k = 0; k < 8; ++k) InsertOne(store, "ZMAPBOUNDMIN", start + k * rpb + 5, 100.0 - static_cast<double>(k));   // every block improves on the one before
+
+    xstore::selectstats::blocks_scanned = 0;
+    xstore::selectstats::bound_reruns = 0;
+    XStore_Proto::Min_REP rep;
+    store.MinAggregate(start, start + 8 * rpb - 1, "ZMAPBOUNDMIN", 0, &rep);
+    ASSERT_EQ(rep.opstatus(), "SUCCESS");
+    EXPECT_DOUBLE_EQ(rep.opresult().doubledata(), 93.0);
+    EXPECT_EQ(xstore::selectstats::blocks_scanned.load(), 1u) << "the running best alone would scan all 8";
+    EXPECT_EQ(xstore::selectstats::bound_reruns.load(), 0u);
+}
+
+TEST_F(XStoreZoneMapTest, MaxBoundScansOnlyTheBlockThatHoldsTheBound) {
+    XStore store;
+    CreateTestDb(store, "ZMAPBOUNDMAX", XStore_Proto::SECOND, 64);
+    const uint64_t rpb = RowsPerBlock(64);
+    const unsigned long long start = BoundStart(rpb);
+    for (uint64_t k = 0; k < 8; ++k) InsertOne(store, "ZMAPBOUNDMAX", start + k * rpb + 5, 100.0 + static_cast<double>(k));
+
+    xstore::selectstats::blocks_scanned = 0;
+    xstore::selectstats::bound_reruns = 0;
+    XStore_Proto::Max_REP rep;
+    store.MaxAggregate(start, start + 8 * rpb - 1, "ZMAPBOUNDMAX", 0, &rep);
+    ASSERT_EQ(rep.opstatus(), "SUCCESS");
+    EXPECT_DOUBLE_EQ(rep.opresult().doubledata(), 107.0);
+    EXPECT_EQ(xstore::selectstats::blocks_scanned.load(), 1u);
+    EXPECT_EQ(xstore::selectstats::bound_reruns.load(), 0u);
+}
+
+TEST_F(XStoreZoneMapTest, MinBoundIgnoresABlockWhoseMinimumWasOverwritten) {
+    // The overwritten block's min is too low (its row is gone) and its block is inexact: it must not set the bound.
+    XStore store;
+    CreateTestDb(store, "ZMAPBOUNDOVR", XStore_Proto::SECOND, 64);
+    const uint64_t rpb = RowsPerBlock(64);
+    const unsigned long long start = BoundStart(rpb);
+    for (uint64_t k = 0; k < 8; ++k) InsertOne(store, "ZMAPBOUNDOVR", start + k * rpb + 5, 100.0 - static_cast<double>(k));
+    InsertOne(store, "ZMAPBOUNDOVR", start + 7 * rpb + 5, 500.0);   // the 93 becomes 500
+
+    XStore_Proto::Min_REP rep;
+    store.MinAggregate(start, start + 8 * rpb - 1, "ZMAPBOUNDOVR", 0, &rep);
+    ASSERT_EQ(rep.opstatus(), "SUCCESS");
+    EXPECT_DOUBLE_EQ(rep.opresult().doubledata(), 94.0);
+}
+
+TEST_F(XStoreZoneMapTest, MinBoundFallsBackWhenTheZoneMapPromisesAValueThatIsNotThere) {
+    // A phantom -1000 in block 3's stats (a row that was never written) is the bound; the walk finds nothing that low in the
+    // block, so the bound was not attained and the walk is repeated without it.
+    XStore store;
+    CreateTestDb(store, "ZMAPBOUNDBAD", XStore_Proto::SECOND, 64);
+    const uint64_t rpb = RowsPerBlock(64);
+    const unsigned long long start = BoundStart(rpb);
+    for (uint64_t k = 0; k < 8; ++k) InsertOne(store, "ZMAPBOUNDBAD", start + k * rpb + 5, 100.0 - static_cast<double>(k));
+    ZoneMapFile &zmap = store.GetOrOpenZoneMap(DbPath("ZMAPBOUNDBAD"), 2023, 64);
+    zmap.UpdateRow(start - kYear2023StartEpoch + 3 * rpb + 9, {ZoneMapObservation{0, -1000.0, true}}, 1);
+
+    xstore::selectstats::bound_reruns = 0;
+    XStore_Proto::Min_REP rep;
+    store.MinAggregate(start, start + 8 * rpb - 1, "ZMAPBOUNDBAD", 0, &rep);
+    ASSERT_EQ(rep.opstatus(), "SUCCESS");
+    EXPECT_DOUBLE_EQ(rep.opresult().doubledata(), 93.0);
+    EXPECT_EQ(xstore::selectstats::bound_reruns.load(), 1u);
+}
+
+TEST_F(XStoreZoneMapTest, MinBoundStillScansTheEdgeBlocksOfARange) {
+    // Block 0 and block 7 are cut by the range: their stats cover rows outside it, so neither may set the bound, and both
+    // must still be scanned for what lies inside. Block 0 holds the in-range minimum (-5) in its second half and a lower value
+    // (-50) in its first half, outside the range; block 7 holds a lower-looking min (-40) outside the range as well.
+    XStore store;
+    CreateTestDb(store, "ZMAPBOUNDEDGE", XStore_Proto::SECOND, 64);
+    const uint64_t rpb = RowsPerBlock(64);
+    const unsigned long long start = BoundStart(rpb);
+    InsertOne(store, "ZMAPBOUNDEDGE", start + 10, -50.0);                  // block 0, before the range
+    InsertOne(store, "ZMAPBOUNDEDGE", start + rpb / 2 + 10, -5.0);         // block 0, inside
+    for (uint64_t k = 1; k < 7; ++k) InsertOne(store, "ZMAPBOUNDEDGE", start + k * rpb + 5, 100.0 - static_cast<double>(k));
+    InsertOne(store, "ZMAPBOUNDEDGE", start + 7 * rpb + 5, 7.0);           // block 7, inside
+    InsertOne(store, "ZMAPBOUNDEDGE", start + 7 * rpb + rpb - 10, -40.0);  // block 7, after the range
+
+    XStore_Proto::Min_REP rep;
+    store.MinAggregate(start + rpb / 2, start + 7 * rpb + rpb / 2, "ZMAPBOUNDEDGE", 0, &rep);
+    ASSERT_EQ(rep.opstatus(), "SUCCESS");
+    EXPECT_DOUBLE_EQ(rep.opresult().doubledata(), -5.0);
+
+    XStore_Proto::Min_REP inner;   // the same range without block 0's second half: the minimum is block 7's 7.0
+    store.MinAggregate(start + rpb / 2 + 11, start + 7 * rpb + rpb / 2, "ZMAPBOUNDEDGE", 0, &inner);
+    ASSERT_EQ(inner.opstatus(), "SUCCESS");
+    EXPECT_DOUBLE_EQ(inner.opresult().doubledata(), 7.0);
+}
+
+}  // namespace

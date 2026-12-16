@@ -9,6 +9,7 @@
 #include "include/XStore/XStore_PreadPool.h"
 #include "include/XStore/XStore_ScanLock.h"
 #include "include/XStore/XStore_ZoneMap.h"
+#include "include/XStore/XStore_SelectStats.h"
 #include "include/XStore/XStore_PendingMap.h"
 #include <spdlog/fmt/fmt.h>
 #include "include/Logger/Logger.h"
@@ -300,6 +301,37 @@ uint64_t AggregateWorkingSetEstimate(unsigned long long start_epoch_t, unsigned 
     const uint64_t values = end_epoch_t - start_epoch_t + 1;
     return values > UINT64_MAX / bytes_per_value ? UINT64_MAX : values * bytes_per_value;   // saturate: refused as too large
 }
+// The best extremum (smallest min for MIN, largest max for MAX) the zone map lists for `column_idx` among the exact blocks that lie
+// wholly inside [start_epoch_t, end_epoch_t], year file by year file; nullopt when there is none. An exact block's extremum is a value
+// some row of it holds, so the answer of the range is at least as good: a block whose own extremum is worse than this bound cannot
+// hold the answer and need not be scanned, wherever the running best of the scan stands. Read without the scan's locks, so a write
+// may take the value away before the scan gets there; MinAggregate/MaxAggregate check the result against the bound and walk again
+// without it when it fell short. A block cut by the range does not count (its extremum may lie outside the range), nor does an
+// inexact one (its extremum may belong to an overwritten or deleted row) or one with no numeric value.
+template <bool kMin, typename Resolution, typename PinYear>
+std::optional<double> ZoneExtremumBound(Resolution resolution, unsigned long long start_epoch_t, unsigned long long end_epoch_t,
+                                        unsigned short column_idx, PinYear &&pin_year) {
+    std::optional<double> bound;
+    for (unsigned long long iter_epoch = start_epoch_t; iter_epoch <= end_epoch_t;) {
+        const TimeStruct curr_ts(iter_epoch, resolution);
+        const unsigned long long end_of_file = std::min(end_epoch_t, static_cast<unsigned long long>(curr_ts.last_epoch));
+        if (const std::optional<ZoneMapFile::Pin> pin = pin_year(curr_ts.year)) {
+            ZoneMapFile &zmap = **pin;
+            const uint64_t rows_per_block = zmap.RowsPerBlockValue();
+            const uint64_t first_row = iter_epoch - curr_ts.first_epoch;
+            const uint64_t last_row = end_of_file - curr_ts.first_epoch;
+            for (uint64_t block = (first_row + rows_per_block - 1) / rows_per_block; (block + 1) * rows_per_block - 1 <= last_row; ++block) {
+                const std::optional<ZoneMapEntry> entry = zmap.TryGetBlockEntry(block, column_idx);
+                if (!entry.has_value() || ZoneMapEntryInexact(*entry) || entry->valid_count == 0) continue;
+                const double value = kMin ? entry->min_value : entry->max_value;
+                if (std::isnan(value)) continue;
+                if (!bound.has_value() || (kMin ? value < *bound : value > *bound)) bound = value;
+            }
+        }
+        iter_epoch = end_of_file + 1;
+    }
+    return bound;
+}
 }  // namespace
 
 template <typename Cmp, typename PruneCheck>
@@ -337,6 +369,7 @@ void XStore::ScanSegmentWithZoneMapPruning(const std::string &db_base_path, unsi
         // Not prunable (no zone-map coverage yet, column past the tracked
         // cap, or the zone map says this block could improve the answer)
         // -- scan it for real.
+        xstore::selectstats::blocks_scanned.fetch_add(1, std::memory_order_relaxed);
         ProcessFileRangeSelect<Cmp>(rows.Rows(block_first_row - first_row, block_row_count, &want), block_row_count, layout, column_idx, best_value, best_data);
     }
 }
@@ -565,23 +598,37 @@ void XStore::MinAggregate(unsigned long long int start_epoch_t, unsigned long lo
     // exercised by any current test and considered acceptable for the same
     // reason real sensor/metric data essentially never produces an exact
     // cross-year tie on an aggregate extremum.
-    MinMaxPartial final = WalkYearSpanParallel<MinMaxPartial>(db_base_path_str, cfg_struct, start_epoch_t, end_epoch_t,
-        MinMaxPartial{},
-        [&](MinMaxPartial &partial, xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process, unsigned short year, unsigned long long first_row_index) {
-            ScanSegmentWithZoneMapPruning<std::less<long double>>(db_base_path_str, year, *layout, EffectiveTrackedColumnCount(cfg_struct),
-                rows, rows_to_process, first_row_index, column_idx, partial.value, partial.data,
-                [&](const ZoneMapEntry &e) {
-                    // MIN: a block whose smallest value is already >= our
-                    // current best can't improve it -- skip.
-                    return partial.value.is_initialized && e.min_value >= partial.value.value;
-                });
-        },
-        [](MinMaxPartial &final_state, MinMaxPartial &partial) {
-            if (partial.value.is_initialized && (!final_state.value.is_initialized || partial.value.value < final_state.value.value)) {
-                final_state.value = partial.value;
-                final_state.data = partial.data;
-            }
-        });
+    const auto pin_year = [&](unsigned short year) -> std::optional<ZoneMapFile::Pin> {
+        if (!std::filesystem::exists(CachedYearFilePath(db_base_path_str, year))) return std::nullopt;
+        return PinZoneMap(db_base_path_str, year, static_cast<uint16_t>(layout->RowLength()), EffectiveTrackedColumnCount(cfg_struct));
+    };
+    const std::optional<double> bound = ZoneExtremumBound<true>(cfg_struct.timeresolution(), start_epoch_t, end_epoch_t, column_idx, pin_year);
+    const auto walk = [&](const std::optional<double> &bound_in) {
+        return WalkYearSpanParallel<MinMaxPartial>(db_base_path_str, cfg_struct, start_epoch_t, end_epoch_t,
+            MinMaxPartial{},
+            [&](MinMaxPartial &partial, xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process, unsigned short year, unsigned long long first_row_index) {
+                ScanSegmentWithZoneMapPruning<std::less<long double>>(db_base_path_str, year, *layout, EffectiveTrackedColumnCount(cfg_struct),
+                    rows, rows_to_process, first_row_index, column_idx, partial.value, partial.data,
+                    [&](const ZoneMapEntry &e) {
+                        // MIN: a block whose smallest value is already >= our
+                        // current best can't improve it -- skip; so is one whose smallest is above the zone map's bound.
+                        return (partial.value.is_initialized && e.min_value >= partial.value.value) || (bound_in.has_value() && e.min_value > *bound_in);
+                    });
+            },
+            [](MinMaxPartial &final_state, MinMaxPartial &partial) {
+                if (partial.value.is_initialized && (!final_state.value.is_initialized || partial.value.value < final_state.value.value)) {
+                    final_state.value = partial.value;
+                    final_state.data = partial.data;
+                }
+            });
+    };
+    MinMaxPartial final = walk(bound);
+    // The bound came from the zone map without the scan's locks: it holds only if the walk found a value at least as good. If a
+    // write took its row away meanwhile, the blocks it pruned may hold the answer, so walk again without it.
+    if (bound.has_value() && !(final.value.is_initialized && final.value.value <= static_cast<long double>(*bound))) {
+        xstore::selectstats::bound_reruns.fetch_add(1, std::memory_order_relaxed);
+        final = walk(std::nullopt);
+    }
 
     if (final.value.is_initialized) {
         return_data->set_opstatus("SUCCESS");
@@ -619,23 +666,37 @@ void XStore::MaxAggregate(unsigned long long int start_epoch_t, unsigned long lo
 
     const std::string unindexed_notice = UnindexedColumnNotice("MAX AGGREGATE", db_name, db_base_path_str, cfg_struct, start_epoch_t, end_epoch_t, column_idx);
 
-    MinMaxPartial final = WalkYearSpanParallel<MinMaxPartial>(db_base_path_str, cfg_struct, start_epoch_t, end_epoch_t,
-        MinMaxPartial{},
-        [&](MinMaxPartial &partial, xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process, unsigned short year, unsigned long long first_row_index) {
-            ScanSegmentWithZoneMapPruning<std::greater<long double>>(db_base_path_str, year, *layout, EffectiveTrackedColumnCount(cfg_struct),
-                rows, rows_to_process, first_row_index, column_idx, partial.value, partial.data,
-                [&](const ZoneMapEntry &e) {
-                    // MAX: a block whose largest value is already <= our
-                    // current best can't improve it -- skip.
-                    return partial.value.is_initialized && e.max_value <= partial.value.value;
-                });
-        },
-        [](MinMaxPartial &final_state, MinMaxPartial &partial) {
-            if (partial.value.is_initialized && (!final_state.value.is_initialized || partial.value.value > final_state.value.value)) {
-                final_state.value = partial.value;
-                final_state.data = partial.data;
-            }
-        });
+    const auto pin_year = [&](unsigned short year) -> std::optional<ZoneMapFile::Pin> {
+        if (!std::filesystem::exists(CachedYearFilePath(db_base_path_str, year))) return std::nullopt;
+        return PinZoneMap(db_base_path_str, year, static_cast<uint16_t>(layout->RowLength()), EffectiveTrackedColumnCount(cfg_struct));
+    };
+    const std::optional<double> bound = ZoneExtremumBound<false>(cfg_struct.timeresolution(), start_epoch_t, end_epoch_t, column_idx, pin_year);
+    const auto walk = [&](const std::optional<double> &bound_in) {
+        return WalkYearSpanParallel<MinMaxPartial>(db_base_path_str, cfg_struct, start_epoch_t, end_epoch_t,
+            MinMaxPartial{},
+            [&](MinMaxPartial &partial, xstore::scanlock::ChunkRows &rows, unsigned long long rows_to_process, unsigned short year, unsigned long long first_row_index) {
+                ScanSegmentWithZoneMapPruning<std::greater<long double>>(db_base_path_str, year, *layout, EffectiveTrackedColumnCount(cfg_struct),
+                    rows, rows_to_process, first_row_index, column_idx, partial.value, partial.data,
+                    [&](const ZoneMapEntry &e) {
+                        // MAX: a block whose largest value is already <= our
+                        // current best can't improve it -- skip; so is one whose largest is below the zone map's bound.
+                        return (partial.value.is_initialized && e.max_value <= partial.value.value) || (bound_in.has_value() && e.max_value < *bound_in);
+                    });
+            },
+            [](MinMaxPartial &final_state, MinMaxPartial &partial) {
+                if (partial.value.is_initialized && (!final_state.value.is_initialized || partial.value.value > final_state.value.value)) {
+                    final_state.value = partial.value;
+                    final_state.data = partial.data;
+                }
+            });
+    };
+    MinMaxPartial final = walk(bound);
+    // The bound came from the zone map without the scan's locks: it holds only if the walk found a value at least as good. If a
+    // write took its row away meanwhile, the blocks it pruned may hold the answer, so walk again without it.
+    if (bound.has_value() && !(final.value.is_initialized && final.value.value >= static_cast<long double>(*bound))) {
+        xstore::selectstats::bound_reruns.fetch_add(1, std::memory_order_relaxed);
+        final = walk(std::nullopt);
+    }
 
     if (final.value.is_initialized) {
         return_data->set_opstatus("SUCCESS");
