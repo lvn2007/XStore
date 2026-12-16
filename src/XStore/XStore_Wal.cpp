@@ -38,7 +38,7 @@ std::atomic<size_t> XStore::active_wal_shard_count{XStoreTunables::WAL_SHARD_COU
 std::atomic<uint64_t> XStore::wal_ring_stalls{0};
 std::atomic<uint64_t> XStore::wal_direct_records{0};
 std::atomic<uint64_t> XStore::wal_ring_records{0};
-moodycamel::ConcurrentQueue<XStore::WalCompletion*> XStore::completion_pool;
+XStore::CompletionPool XStore::completion_pool;
 #ifdef XSTORE_WAL_STATS_ENABLED
 std::atomic<bool> XStore::wal_stats_stop_flag{false};
 std::thread XStore::wal_stats_reporter_thread;

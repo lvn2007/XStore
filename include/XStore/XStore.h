@@ -281,7 +281,14 @@ class XStore {
         // hard cap to run past. No LightweightSemaphore state to reset
         // between uses: a matched signal()/wait() pair always leaves its
         // count back at 0.
-        static moodycamel::ConcurrentQueue<WalCompletion*> completion_pool;
+        // The destructor deletes what is pooled: the queue's own destruction at exit would otherwise drop the only references to the objects.
+        struct CompletionPool : moodycamel::ConcurrentQueue<WalCompletion*> {
+            ~CompletionPool() {
+                WalCompletion *completion = nullptr;
+                while (try_dequeue(completion)) delete completion;
+            }
+        };
+        static CompletionPool completion_pool;
 
         struct WalRecord {
             std::string db_name;               // already upper-cased
