@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 int CreateIndexReplacement(const std::string &path, const void *header, size_t header_bytes) {
@@ -503,6 +504,21 @@ std::optional<ZoneMapEntry> ZoneMapFile::TryGetBlockEntry(uint64_t block_index, 
     // 0 bytes: past the end of the file, a never-touched block -- the zeroed entry is the true answer.
     if (read_bytes != 0 && read_bytes != static_cast<ssize_t>(sizeof(entry))) return std::nullopt;
     return entry;
+}
+
+void ZoneMapFile::PrefetchBlockEntries(uint64_t first_block, uint64_t end_block, uint32_t column) {
+    std::shared_lock lock(mutex_);
+    if (column >= header_.tracked_column_count) return;
+    end_block = std::min(end_block, frontier_ / header_.rows_per_block);   // blocks a running rebuild has not reached are read from the old file
+    if (first_block >= end_block) return;
+    // The farthest entry cached means the range was read lately: skip the hint, which costs a syscall that 64 concurrent
+    // queries on a warm file would pay for nothing (measured +6 % warm with a hint per block).
+    ZoneMapEntry probe;
+    const iovec target{&probe, sizeof(probe)};
+    if (preadv2(fd_, &target, 1, BlockFileOffset(end_block - 1) + static_cast<off_t>(column * sizeof(ZoneMapEntry)), RWF_NOWAIT) == static_cast<ssize_t>(sizeof(probe))) return;
+    // One hint over the whole range: sequential disk reads rather than one page-sized read per block. A hint only: a failure
+    // means the later reads wait for the disk themselves.
+    (void)posix_fadvise(fd_, BlockFileOffset(first_block), BlockFileOffset(end_block) - BlockFileOffset(first_block), POSIX_FADV_WILLNEED);
 }
 
 void ZoneMapFile::MarkDirtyOnDisk() {

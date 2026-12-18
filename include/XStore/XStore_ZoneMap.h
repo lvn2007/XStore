@@ -386,6 +386,11 @@ public:
     // as above, and for a column at or past the tracked width. Lookups run concurrently with each other.
     std::optional<ZoneMapEntry> TryGetBlockEntry(uint64_t block_index, uint32_t column);
 
+    // Starts the disk reads of one column's entries for blocks [first_block, end_block) and returns without waiting for them.
+    // A column's entries lie one block record apart, so with the file out of the page cache the TryGetBlockEntry calls of a
+    // range each wait for their own page in turn (about 70 us each on NVMe); after this call they overlap. Changes no state.
+    void PrefetchBlockEntries(uint64_t first_block, uint64_t end_block, uint32_t column);
+
     ~ZoneMapFile();
 
     // The rows of this year file whose index update is outstanding (nullptr = none are ever pending, e.g. a file

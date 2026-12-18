@@ -320,6 +320,8 @@ std::optional<double> ZoneExtremumBound(Resolution resolution, unsigned long lon
             const uint64_t rows_per_block = zmap.RowsPerBlockValue();
             const uint64_t first_row = iter_epoch - curr_ts.first_epoch;
             const uint64_t last_row = end_of_file - curr_ts.first_epoch;
+            // Out of the page cache each of the entry reads below would wait for its own disk read in turn; start them all first.
+            zmap.PrefetchBlockEntries((first_row + rows_per_block - 1) / rows_per_block, (last_row + 1) / rows_per_block, column_idx);
             for (uint64_t block = (first_row + rows_per_block - 1) / rows_per_block; (block + 1) * rows_per_block - 1 <= last_row; ++block) {
                 const std::optional<ZoneMapEntry> entry = zmap.TryGetBlockEntry(block, column_idx);
                 if (!entry.has_value() || ZoneMapEntryInexact(*entry) || entry->valid_count == 0) continue;

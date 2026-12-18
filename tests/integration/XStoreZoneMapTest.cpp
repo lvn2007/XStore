@@ -214,6 +214,34 @@ TEST(ZoneMapFileTest, ColumnIndexAtOrPastCapIsSilentlyIgnored) {
     EXPECT_EQ(stats->size(), XStoreTunables::ZONE_MAP_MAX_TRACKED_COLUMNS);
 }
 
+TEST(ZoneMapFileTest, PrefetchBlockEntriesChangesNothingAndAcceptsAnyRange) {
+    ScratchDir scratch("zone_map_file_test_prefetch");
+    std::filesystem::path path = scratch.test_root / "2024.zmap";
+    uint64_t rows_per_block = 0;
+    {
+        ZoneMapFile zmap;
+        ASSERT_TRUE(zmap.Open(path.string(), 64));
+        rows_per_block = zmap.RowsPerBlockValue();
+        for (uint64_t block = 0; block < 4; ++block) zmap.UpdateRow(block * rows_per_block, {{0, 10.0 + static_cast<double>(block), true}}, 1);
+    }
+    ZoneMapFile zmap;      // reopened: nothing cached, every entry read goes to the file
+    ASSERT_TRUE(zmap.Open(path.string(), 64));
+    zmap.PrefetchBlockEntries(0, 4, 0);
+    zmap.PrefetchBlockEntries(2, 1000, 0);                                               // far past the end of the file
+    zmap.PrefetchBlockEntries(3, 3, 0);                                                  // empty range
+    zmap.PrefetchBlockEntries(4, 2, 0);                                                  // reversed range
+    zmap.PrefetchBlockEntries(0, 4, XStoreTunables::ZONE_MAP_MAX_TRACKED_COLUMNS);       // column past the tracked width
+    for (uint64_t block = 0; block < 4; ++block) {
+        const auto entry = zmap.TryGetBlockEntry(block, 0);
+        ASSERT_TRUE(entry.has_value());
+        EXPECT_DOUBLE_EQ(entry->min_value, 10.0 + static_cast<double>(block));
+        EXPECT_EQ(entry->valid_count, 1u);
+    }
+    const auto untouched = zmap.TryGetBlockEntry(900, 0);
+    ASSERT_TRUE(untouched.has_value());
+    EXPECT_EQ(untouched->valid_count, 0u);
+}
+
 } // namespace
 
 // Shared fixture for every zone-map test in this file (Tasks 3-7 all use
