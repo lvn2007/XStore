@@ -392,6 +392,8 @@ void XStore::AccumulateSegmentWithZoneMapPushdown(const std::string &db_base_pat
     uint64_t last_row = first_row_index + rows_to_process - 1;
 
     const xstore::frozen::CellBytes want = xstore::frozen::BytesOfColumn(layout, column_idx);
+    // Only blocks wholly inside the range are read from the zone map; out of the page cache start those reads together (as MIN/MAX do).
+    zmap.PrefetchBlockEntries((first_row + rows_per_block - 1) / rows_per_block, (last_row + 1) / rows_per_block, column_idx);
     for (uint64_t block = BlockIndexForRow(first_row, rows_per_block);
          block <= BlockIndexForRow(last_row, rows_per_block);
          ++block) {
