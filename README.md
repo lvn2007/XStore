@@ -19,6 +19,8 @@ Lan Nguyen, Ioan Raicu.
 IEEE International Conference on Big Data (IEEE BigData 2026), December 14-17, 2026
 ```
 
+🏆 **Best Student Paper Runner-up Award**, IEEE BigData 2026
+
 ```bibtex
 @inproceedings{nguyen2026xstore,
   author    = {Nguyen, Lan and Raicu, Ioan},
