@@ -1,6 +1,7 @@
 #include "include/Networking/ZMQ_Server.h"
 #include "include/XStore/XStore.h"
 #include "include/XStore/XStore_AutoFreezer.h"
+#include "include/XStore/XStore_ExtentWarm.h"
 #include "include/XStore/XStore_ChunkPool.h"
 #include "include/XStore/XStore_DirLock.h"
 #include "include/XStore/XStore_FrozenFile.h"
@@ -302,6 +303,17 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    // XSTORE_EXTENT_WARM_INTERVAL_SECONDS (300, 0 = at start only): how often the extent maps are loaded again (XStore_ExtentWarm.h).
+    uint32_t extent_warm_interval = 300;
+    {
+        std::string error;
+        if (!xstore::ParseExtentWarmInterval(std::getenv("XSTORE_EXTENT_WARM_INTERVAL_SECONDS"), extent_warm_interval, error)) {
+            spdlog::error("[CONFIG] - {}", error);
+            spdlog::default_logger()->flush();
+            exit(1);
+        }
+    }
+
     // Bootstrap XStore instance: its constructor is what actually starts
     // StartWalWriters (via a process-wide once_flag) and runs InitDB for
     // data_store_dir -- neither is called directly from main.cpp elsewhere.
@@ -331,6 +343,8 @@ int main(int argc, char *argv[]) {
     spdlog::info("[BOOT] - Automatic freezer {} (XSTORE_AUTO_FREEZE; idle {} s, duty {} %, pass every {} s)", auto_freeze.enabled ? "ON" : "off",
                  auto_freeze.idle_seconds, auto_freeze.duty_percent, auto_freeze.interval_seconds);
     xstore::frozen::StartAutoFreezerThread(bootstrap_store->data_store_dir, auto_freeze);
+    spdlog::info("[BOOT] - Extent maps loaded again every {} s (XSTORE_EXTENT_WARM_INTERVAL_SECONDS; 0 = only at start, XSTORE_EXTENT_WARM=0 = never)", extent_warm_interval);
+    xstore::StartExtentWarmThread(bootstrap_store->data_store_dir, extent_warm_interval);
 
     // Spin ZMQ Server. Returns after a stop signal, once the workers have
     // drained (or the drain timeout hit).
@@ -351,6 +365,7 @@ int main(int argc, char *argv[]) {
     // Server quiescent: no request can mutate data from here on. The
     // bitmap build thread is stopped first so it cannot re-dirty an index.
     xstore::frozen::StopAutoFreezerThread();   // before the WAL writers stop: no freeze may be running then
+    xstore::StopExtentWarmThread();
     XStore::StopBitmapBuildThread();
     XStore::Shutdown();
     spdlog::info("[SHUTDOWN] - Clean shutdown complete");

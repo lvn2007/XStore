@@ -15,6 +15,7 @@
 #include "XStoreSyscallFault.h"
 #include "XStoreTestSupport.h"
 #include <cstdio>
+#include <chrono>
 #include <cstring>
 #include <optional>
 #include <shared_mutex>
@@ -266,6 +267,43 @@ TEST(ExtentWarmTest, ReportsTheExtentsOfASparseFileAndChangesNothing) {
     EXPECT_EQ(std::filesystem::file_size(year), size_before);
     const int bad_fd = -1;
     EXPECT_EQ(xstore::WarmExtentMap(bad_fd), 0u);
+}
+
+TEST(ExtentWarmTest, TheRefresherThreadRunsPassesAndStopsPromptly) {
+    ScratchDir scratch("extent_warm_thread_test");
+    std::filesystem::create_directories(scratch.test_root / "DB1");
+    const int fd = open((scratch.test_root / "DB1" / "2024.XSTORE").c_str(), O_RDWR | O_CREAT, 0644);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(pwrite(fd, "x", 1, 0), 1);
+    close(fd);
+    xstore::StartExtentWarmThread(scratch.test_root.string(), 0);                       // 0: no thread
+    EXPECT_EQ(xstore::ExtentWarmPasses(), 0u);
+    xstore::StartExtentWarmThread(scratch.test_root.string(), 1);
+    xstore::StartExtentWarmThread(scratch.test_root.string(), 1);                       // already running: a no-op
+    for (int i = 0; i < 100 && xstore::ExtentWarmPasses() < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_GE(xstore::ExtentWarmPasses(), 2u);
+    const auto t0 = std::chrono::steady_clock::now();
+    xstore::StopExtentWarmThread();                                                      // wakes the sleeping thread at once, not after the interval
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::milliseconds(500));
+    xstore::StopExtentWarmThread();                                                      // stopped already: a no-op
+}
+
+TEST(ExtentWarmTest, TheIntervalSettingIsParsedStrictly) {
+    uint32_t seconds = 300;
+    std::string error;
+    EXPECT_TRUE(xstore::ParseExtentWarmInterval(nullptr, seconds, error));
+    EXPECT_EQ(seconds, 300u);
+    EXPECT_TRUE(xstore::ParseExtentWarmInterval("0", seconds, error));
+    EXPECT_EQ(seconds, 0u);
+    EXPECT_TRUE(xstore::ParseExtentWarmInterval("86400", seconds, error));
+    EXPECT_EQ(seconds, 86400u);
+    for (const char *bad : {"", "abc", "-1", "5s", " 5", "86401", "99999999999"}) {
+        seconds = 7;
+        error.clear();
+        EXPECT_FALSE(xstore::ParseExtentWarmInterval(bad, seconds, error)) << bad;
+        EXPECT_EQ(seconds, 7u) << bad;
+        EXPECT_NE(error.find("XSTORE_EXTENT_WARM_INTERVAL_SECONDS"), std::string::npos) << bad;
+    }
 }
 
 } // namespace
