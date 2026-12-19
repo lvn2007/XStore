@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include "include/XStore/XStore.h"
 #include "include/XStore/XStore_ZoneMap.h"
+#include "include/XStore/XStore_ExtentWarm.h"
 #include "include/XStore/XStore_CatIdx.h"
 #include "include/XStore/XStore_Indexer.h"
 #include "include/XStore/XStore_RowScan.h"
@@ -240,6 +241,31 @@ TEST(ZoneMapFileTest, PrefetchBlockEntriesChangesNothingAndAcceptsAnyRange) {
     const auto untouched = zmap.TryGetBlockEntry(900, 0);
     ASSERT_TRUE(untouched.has_value());
     EXPECT_EQ(untouched->valid_count, 0u);
+}
+
+TEST(ExtentWarmTest, ReportsTheExtentsOfASparseFileAndChangesNothing) {
+    ScratchDir scratch("extent_warm_test");
+    const std::filesystem::path year = scratch.test_root / "2024.XSTORE";
+    const std::filesystem::path zmap = scratch.test_root / "2024.zmap";
+    const std::filesystem::path other = scratch.test_root / "notes.txt";
+    const std::string block(4096, 'x');
+    for (const auto &path : {year, zmap, other}) {
+        const int fd = open(path.c_str(), O_RDWR | O_CREAT, 0644);
+        ASSERT_GE(fd, 0);
+        for (const off_t at : {off_t{0}, off_t{8} << 20, off_t{64} << 20}) ASSERT_EQ(pwrite(fd, block.data(), block.size(), at), 4096);
+        ASSERT_EQ(fsync(fd), 0);
+        if (path == year) {
+            const size_t extents = xstore::WarmExtentMap(fd);
+            EXPECT_TRUE(extents == 0 || extents == 3) << extents;   // 0: a filesystem without FIEMAP
+        }
+        close(fd);
+    }
+    const auto size_before = std::filesystem::file_size(year);
+    EXPECT_EQ(xstore::WarmExtentMaps(scratch.test_root.string()), 2u);     // the year file and the zone map, not notes.txt
+    EXPECT_EQ(xstore::WarmExtentMaps((scratch.test_root / "absent").string()), 0u);
+    EXPECT_EQ(std::filesystem::file_size(year), size_before);
+    const int bad_fd = -1;
+    EXPECT_EQ(xstore::WarmExtentMap(bad_fd), 0u);
 }
 
 } // namespace

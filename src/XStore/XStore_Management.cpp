@@ -1,6 +1,7 @@
 #include "include/XStore/XStore_Internal.h"
 #include "include/XStore/XStore_PendingMap.h"
 #include "include/XStore/XStore_Indexer.h"
+#include "include/XStore/XStore_ExtentWarm.h"
 #include "include/XStore/XStore_DirLock.h"
 #include "include/DataStructs/FileRangeLock.h"
 #include "include/DataStructs/TimeStruct.h"
@@ -1607,6 +1608,8 @@ void XStore::InitDB() {
             replayed_it == replayed_years.end() ? kNoForcedYears : replayed_it->second;
         RemoveIndexReplacementOrphans(p.path().string());
         RebuildStaleIndexesForDb(curr_db_name, p.path().string(), cfg_struct, force_rebuild_years_for_db);
+        // After the rebuilds (they replace .zmap files): the first cold query of each year then reads data, not extent-tree blocks as well.
+        xstore::WarmExtentMaps(p.path().string());
     }
 }
 
