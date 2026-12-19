@@ -622,47 +622,185 @@ bool EncodeColumns(const char *rows, uint32_t row_count, uint32_t row_length, co
     return true;
 }
 
-DecodeStatus DecodeColumns(const char *payload, size_t size, uint32_t row_count, uint32_t row_length, char *rows, const CellBytes *want) {
-    if (row_count == 0 || row_count > COLUMNS_MAX_ROWS || row_length == 0) return DecodeStatus::kCorrupt;
-    const size_t length = row_length;
-    Reader reader{payload, size};
+namespace {
+
+// The directory of a column payload: flags, the cells, the dynamic columns, then each stream's encoding and byte length (the rest stream last).
+struct Directory {
     uint8_t flags = 0;
-    uint16_t typed = 0;
-    if (!reader.Take(flags) || (flags & ~FLAG_HOLES_SUBSTITUTED) != 0 || !reader.Take(typed)) return DecodeStatus::kCorrupt;
-    std::vector<bool> used(length, false);
+    std::vector<bool> used;
     std::vector<Stream> streams;
+    std::vector<std::pair<uint8_t, uint64_t>> entries;   // encoding, length; the rest stream last
+    size_t bytes = 0;                                    // the directory's own length
+};
+
+bool ParseDirectory(const char *payload, size_t size, size_t length, Directory &out) {
+    Reader reader{payload, size};
+    uint16_t typed = 0;
+    if (!reader.Take(out.flags) || (out.flags & ~FLAG_HOLES_SUBSTITUTED) != 0 || !reader.Take(typed)) return false;
+    out.used.assign(length, false);
     for (size_t c = 0; c < typed; ++c) {
         uint16_t offset = 0;
         uint8_t width = 0;
-        if (!reader.Take(offset) || !reader.Take(width) || !ValidWidth(width) || !Claim(used, offset, width)) return DecodeStatus::kCorrupt;
-        streams.push_back({offset, width, false});
+        if (!reader.Take(offset) || !reader.Take(width) || !ValidWidth(width) || !Claim(out.used, offset, width)) return false;
+        out.streams.push_back({offset, width, false});
     }
     uint16_t dynamic_start = 0, dynamic = 0;
-    if (!reader.Take(dynamic_start) || !reader.Take(dynamic)) return DecodeStatus::kCorrupt;
+    if (!reader.Take(dynamic_start) || !reader.Take(dynamic)) return false;
     for (size_t k = 0; k < dynamic; ++k) {
         const size_t at = dynamic_start + layout::RowLayout::DYNAMIC_CELL_BYTES * k;
-        if (!Claim(used, at, layout::RowLayout::DYNAMIC_CELL_BYTES)) return DecodeStatus::kCorrupt;
-        streams.push_back({at, 1, false});
-        streams.push_back({at + 1, 8, false});
+        if (!Claim(out.used, at, layout::RowLayout::DYNAMIC_CELL_BYTES)) return false;
+        out.streams.push_back({at, 1, false});
+        out.streams.push_back({at + 1, 8, false});
     }
-    std::vector<std::pair<uint8_t, uint64_t>> entries(streams.size() + 1);   // encoding, length; the rest stream last
-    for (auto &[encoding, bytes] : entries) {
-        if (!reader.Take(encoding) || !reader.Varint(bytes) || encoding > static_cast<uint8_t>(Encoding::kShuffledZstd)) return DecodeStatus::kCorrupt;
+    out.entries.resize(out.streams.size() + 1);
+    for (auto &[encoding, bytes] : out.entries) {
+        if (!reader.Take(encoding) || !reader.Varint(bytes) || encoding > static_cast<uint8_t>(Encoding::kShuffledZstd)) return false;
     }
-    uint64_t total = 0;
-    for (const auto &entry : entries) total += entry.second;
-    if (total != size - reader.at) return DecodeStatus::kCorrupt;
+    out.bytes = reader.at;
+    return true;
+}
 
-    const char *data = payload + reader.at;
-    for (size_t i = 0; i < streams.size(); ++i) {
-        const Stream &s = streams[i];
-        const auto [encoding, bytes] = entries[i];
-        // Byte 0 always: a layout may hold a cell there, and it is the row marker. Skipped streams are covered by the image CRC.
-        const bool needed = want == nullptr || s.offset == 0 || (s.offset < size_t{want->offset} + want->width && want->offset < s.offset + s.width);
-        if (needed && !columns::DecodeCells(static_cast<Encoding>(encoding), std::string_view(data, bytes), s.width, rows + s.offset, length, row_count)) {
-            return DecodeStatus::kCorrupt;
+// A grouped payload (header flag FLAG_ZSTD_COLUMNS): [u32 directory length][u32 stored length][directory, a zstd frame when shorter]
+// [u16 streams per group][u16 groups][per group: u32 length, u32 stored length][the groups, each a zstd frame when shorter][the rest stream].
+// A group holds the bytes of consecutive streams, so a one-column decode inflates only the groups of the streams it needs.
+constexpr size_t GROUP_TABLE_ENTRY = 8;
+constexpr uint32_t DIRECTORY_MAX = 1u << 20;
+
+// Appends the bytes to out as a zstd frame when that is shorter, else as they are. Returns the stored length.
+uint32_t AppendFramed(const char *bytes, size_t size, std::string &out) {
+    const size_t at = out.size();
+    if (!detail::AppendZstd(bytes, size, XStoreTunables::FREEZE_COLUMNS_ZSTD_LEVEL, out) || out.size() - at >= size) {
+        out.resize(at);
+        out.append(bytes, size);
+    }
+    return static_cast<uint32_t>(out.size() - at);
+}
+
+}  // namespace
+
+bool GroupColumns(const std::string &plain, uint32_t row_length, std::string &out) {
+    Directory dir;
+    if (row_length == 0 || !ParseDirectory(plain.data(), plain.size(), row_length, dir) || dir.bytes > DIRECTORY_MAX) return false;
+    uint64_t total = 0;
+    for (const auto &entry : dir.entries) total += entry.second;
+    if (total != plain.size() - dir.bytes) return false;
+    const size_t group_streams = XStoreTunables::FREEZE_COLUMNS_GROUP_STREAMS;
+    const size_t groups = (dir.streams.size() + group_streams - 1) / group_streams;
+    if (groups > UINT16_MAX) return false;
+    const auto put = [&out](auto value) { out.append(reinterpret_cast<const char *>(&value), sizeof value); };
+
+    out.clear();
+    put(static_cast<uint32_t>(dir.bytes));
+    const size_t directory_stored_at = out.size();
+    put(uint32_t{0});
+    const uint32_t directory_stored = AppendFramed(plain.data(), dir.bytes, out);
+    std::memcpy(out.data() + directory_stored_at, &directory_stored, sizeof directory_stored);
+    put(static_cast<uint16_t>(group_streams));
+    put(static_cast<uint16_t>(groups));
+    const size_t table = out.size();
+    out.append(groups * GROUP_TABLE_ENTRY, '\0');
+    const char *data = plain.data() + dir.bytes;
+    for (size_t g = 0; g < groups; ++g) {
+        size_t raw = 0;
+        for (size_t i = g * group_streams; i < std::min(dir.streams.size(), (g + 1) * group_streams); ++i) raw += dir.entries[i].second;
+        const uint32_t sizes[2] = {static_cast<uint32_t>(raw), AppendFramed(data, raw, out)};
+        std::memcpy(out.data() + table + g * GROUP_TABLE_ENTRY, sizes, sizeof sizes);
+        data += raw;
+    }
+    out.append(data, dir.entries.back().second);   // the rest stream is zstd already, or constant
+    return true;
+}
+
+DecodeStatus DecodeColumns(const char *payload, size_t size, uint32_t row_count, uint32_t row_length, char *rows, const CellBytes *want, bool grouped) {
+    if (row_count == 0 || row_count > COLUMNS_MAX_ROWS || row_length == 0) return DecodeStatus::kCorrupt;
+    const size_t length = row_length;
+
+    // Where the directory and the stream bytes are: in the payload itself (plain: one group of every stream, stored as it is), or in a grouped payload.
+    struct Group {
+        uint32_t raw, stored;
+    };
+    std::vector<Group> groups;
+    size_t group_streams = 0;
+    const char *frames = nullptr;       // the first group
+    size_t frames_size = 0;
+    const char *directory_bytes = payload;
+    size_t directory_size = size;
+    thread_local std::string directory_buffer;
+    if (grouped) {
+        Reader wrapper{payload, size};
+        uint32_t raw = 0, stored = 0;
+        uint16_t per_group = 0, count = 0;
+        if (!wrapper.Take(raw) || !wrapper.Take(stored) || raw > DIRECTORY_MAX || stored > raw || size - wrapper.at < stored) return DecodeStatus::kCorrupt;
+        directory_bytes = payload + wrapper.at;
+        directory_size = raw;
+        wrapper.at += stored;
+        if (stored != raw) {
+            directory_buffer.resize(raw);
+            const DecodeStatus status = detail::Unzstd(directory_bytes, stored, directory_buffer.data(), raw);
+            if (status != DecodeStatus::kOk) return status;
+            directory_bytes = directory_buffer.data();
         }
-        data += bytes;
+        if (!wrapper.Take(per_group) || !wrapper.Take(count) || per_group == 0 || (size - wrapper.at) / GROUP_TABLE_ENTRY < count) return DecodeStatus::kCorrupt;
+        group_streams = per_group;
+        groups.resize(count);
+        for (Group &group : groups) {
+            if (!wrapper.Take(group.raw) || !wrapper.Take(group.stored) || group.stored > group.raw) return DecodeStatus::kCorrupt;
+        }
+        frames = payload + wrapper.at;
+        frames_size = size - wrapper.at;
+    }
+
+    Directory dir;
+    if (!ParseDirectory(directory_bytes, directory_size, length, dir)) return DecodeStatus::kCorrupt;
+    const std::vector<Stream> &streams = dir.streams;
+    const auto &entries = dir.entries;
+    const uint8_t flags = dir.flags;
+    const std::vector<bool> &used = dir.used;
+    if (!grouped) {
+        uint64_t all = 0;
+        for (size_t i = 0; i < streams.size(); ++i) all += entries[i].second;
+        if (all > UINT32_MAX) return DecodeStatus::kCorrupt;
+        groups.assign(1, Group{static_cast<uint32_t>(all), static_cast<uint32_t>(all)});
+        group_streams = std::max<size_t>(1, streams.size());
+        frames = payload + dir.bytes;
+        frames_size = size - dir.bytes;
+    } else if (groups.size() != (streams.size() + group_streams - 1) / group_streams) {
+        return DecodeStatus::kCorrupt;
+    }
+    uint64_t stored_total = 0;
+    for (size_t g = 0; g < groups.size(); ++g) {
+        uint64_t raw = 0;
+        for (size_t i = g * group_streams; i < std::min(streams.size(), (g + 1) * group_streams); ++i) raw += entries[i].second;
+        if (raw != groups[g].raw) return DecodeStatus::kCorrupt;
+        stored_total += groups[g].stored;
+    }
+    if (stored_total > frames_size || entries.back().second != frames_size - stored_total) return DecodeStatus::kCorrupt;
+
+    const char *data = frames;
+    thread_local std::string group_buffer;
+    for (size_t g = 0; g < groups.size(); ++g) {
+        const size_t first = g * group_streams, last = std::min(streams.size(), first + group_streams);
+        const char *base = groups[g].stored == groups[g].raw ? data : nullptr;   // the group's bytes, once they are there
+        size_t at = 0;
+        for (size_t i = first; i < last; ++i) {
+            const Stream &s = streams[i];
+            const auto [encoding, bytes] = entries[i];
+            // Byte 0 always: a layout may hold a cell there, and it is the row marker. Skipped streams are covered by the image CRC.
+            const bool needed = want == nullptr || s.offset == 0 || (s.offset < size_t{want->offset} + want->width && want->offset < s.offset + s.width);
+            if (needed) {
+                if (base == nullptr) {
+                    group_buffer.resize(groups[g].raw);
+                    const DecodeStatus status = detail::Unzstd(data, groups[g].stored, group_buffer.data(), groups[g].raw);
+                    if (status != DecodeStatus::kOk) return status;
+                    base = group_buffer.data();
+                }
+                if (!columns::DecodeCells(static_cast<Encoding>(encoding), std::string_view(base + at, bytes), s.width, rows + s.offset, length, row_count)) {
+                    return DecodeStatus::kCorrupt;
+                }
+            }
+            at += bytes;
+        }
+        data += groups[g].stored;
     }
 
     // The rest stream goes back as runs of neighboring bytes: {offset in the slot, length}.

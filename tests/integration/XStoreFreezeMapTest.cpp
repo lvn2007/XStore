@@ -474,7 +474,7 @@ TEST_F(FreezeMapFiles, RebuildTreatsAnImpossibleHeaderAsADamagedFrozenBlock) {
     const std::vector<Case> cases = {
         {1, "version", [](BlockHeader &h) { h.version = BLOCK_VERSION + 1; }, false},
         {2, "codec", [](BlockHeader &h) { h.codec = 9; }, false},
-        {3, "flags", [](BlockHeader &h) { h.flags = 1; }, false},
+        {3, "flags", [](BlockHeader &h) { h.flags = 0x80; }, false},
         {4, "raw_length", [](BlockHeader &h) { h.raw_length -= 1408; }, false},
         {5, "image one byte past the block", [&](BlockHeader &h) { h.compressed_length = static_cast<uint32_t>(g.ByteLength(5) - BLOCK_HEADER_BYTES + 1); }, false},
         {6, "64 + compressed_length wraps in 32 bits", [](BlockHeader &h) { h.compressed_length = UINT32_MAX - 15; }, false},

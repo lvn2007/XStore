@@ -30,6 +30,14 @@ inline constexpr uint8_t ALL_METHODS = MethodBit(Method::kZstdRows) | MethodBit(
     return codec >= static_cast<uint8_t>(Method::kZstdRows) && codec <= static_cast<uint8_t>(Method::kColumns);
 }
 
+// Header flags. FLAG_ZSTD_COLUMNS (kColumns only): the column payload is grouped, zstd frames over groups of streams (GroupColumns), which saves the
+// redundancy between neighboring streams and still lets a one-column read inflate one group.
+// A block without it is read as before; an older build reads a block with it as corrupt, so the flag never shows up in a database an older build opens.
+inline constexpr uint8_t FLAG_ZSTD_COLUMNS = 1;
+[[nodiscard]] constexpr bool KnownFlags(uint8_t codec, uint8_t flags) {
+    return (flags & ~FLAG_ZSTD_COLUMNS) == 0 && ((flags & FLAG_ZSTD_COLUMNS) == 0 || codec == static_cast<uint8_t>(Method::kColumns));
+}
+
 // Little-endian host assumed, as for every other raw-struct file of XStore (.zmap, .catidx).
 struct BlockHeader {
     uint8_t magic;

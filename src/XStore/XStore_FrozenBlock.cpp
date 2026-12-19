@@ -68,9 +68,11 @@ DecodeStatus DecodePayload(const BlockHeader &header, const char *payload, char 
             detail::UnshuffleBytes(planes.data(), header.row_count, header.raw_length / header.row_count, raw_out);
             return DecodeStatus::kOk;
         }
-        case Method::kColumns:
+        case Method::kColumns: {
             if (header.row_count == 0 || header.raw_length % header.row_count != 0) return DecodeStatus::kCorrupt;
-            return DecodeColumns(payload, header.compressed_length, header.row_count, header.raw_length / header.row_count, raw_out, want);
+            const uint32_t row_length = header.raw_length / header.row_count;
+            return DecodeColumns(payload, header.compressed_length, header.row_count, row_length, raw_out, want, (header.flags & FLAG_ZSTD_COLUMNS) != 0);
+        }
     }
     return DecodeStatus::kCorrupt;
 }
@@ -135,6 +137,7 @@ bool EncodeBlock(Method method, const char *rows, uint32_t raw_length, uint32_t 
                  std::string &image, ColumnHints *hints) {
     if (raw_length == 0) return false;
     image.assign(BLOCK_HEADER_BYTES, '\0');
+    uint8_t flags = 0;
     switch (method) {
         case Method::kZstdRows:
             if (!detail::AppendZstd(rows, raw_length, XStoreTunables::FREEZE_ZSTD_LEVEL, image)) return false;
@@ -147,12 +150,23 @@ bool EncodeBlock(Method method, const char *rows, uint32_t raw_length, uint32_t 
             if (!detail::AppendZstd(planes.data(), planes.size(), XStoreTunables::FREEZE_SHUFFLE_ZSTD_LEVEL, image)) return false;
             break;
         }
-        case Method::kColumns:
+        case Method::kColumns: {
+            thread_local std::string payload;
+            payload.clear();
             if (columns == nullptr || row_count == 0 || raw_length % row_count != 0 ||
-                !EncodeColumns(rows, row_count, raw_length / row_count, *columns, image, hints)) {
+                !EncodeColumns(rows, row_count, raw_length / row_count, *columns, payload, hints)) {
                 return false;
             }
+            thread_local std::string grouped;
+            if (GroupColumns(payload, raw_length / row_count, grouped) &&
+                grouped.size() * 100 <= payload.size() * (100 - XStoreTunables::FREEZE_COLUMNS_ZSTD_MIN_SAVING_PERCENT)) {
+                image += grouped;
+                flags = FLAG_ZSTD_COLUMNS;
+            } else {
+                image += payload;
+            }
             break;
+        }
     }
     const size_t payload = image.size() - BLOCK_HEADER_BYTES;
     if (payload > UINT32_MAX) return false;
@@ -160,6 +174,7 @@ bool EncodeBlock(Method method, const char *rows, uint32_t raw_length, uint32_t 
     header.magic = BLOCK_MAGIC;
     header.version = BLOCK_VERSION;
     header.codec = static_cast<uint8_t>(method);
+    header.flags = flags;
     header.sequence = sequence;
     header.row_count = row_count;
     header.raw_length = raw_length;
@@ -182,7 +197,7 @@ DecodeStatus DecodeBlock(const char *image, size_t image_size, uint32_t expected
     if (image_size < BLOCK_HEADER_BYTES) return DecodeStatus::kCorrupt;
     BlockHeader header;
     std::memcpy(&header, image, sizeof header);
-    if (header.version != BLOCK_VERSION || header.flags != 0 || header.raw_length != expected_raw_length || header.row_count != expected_row_count ||
+    if (header.version != BLOCK_VERSION || !KnownFlags(header.codec, header.flags) || header.raw_length != expected_raw_length || header.row_count != expected_row_count ||
         header.compressed_length > image_size - BLOCK_HEADER_BYTES) {
         return DecodeStatus::kCorrupt;
     }

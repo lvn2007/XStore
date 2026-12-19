@@ -172,7 +172,7 @@ TEST(FrozenBlockTest, AForgedHeaderWithAValidCrcIsRefused) {
     ASSERT_EQ(Decode(Forged(image, offsetof(BlockHeader, sequence), uint64_t{9})), DecodeStatus::kOk) << "the resealing itself must be right";
     EXPECT_EQ(Decode(Forged(image, offsetof(BlockHeader, version), uint8_t{2})), DecodeStatus::kCorrupt) << "version";
     EXPECT_EQ(Decode(Forged(image, offsetof(BlockHeader, codec), uint8_t{9})), DecodeStatus::kCorrupt) << "codec";
-    EXPECT_EQ(Decode(Forged(image, offsetof(BlockHeader, flags), uint8_t{1})), DecodeStatus::kCorrupt) << "flags";
+    EXPECT_EQ(Decode(Forged(image, offsetof(BlockHeader, flags), uint8_t{0x80})), DecodeStatus::kCorrupt) << "flags";
 }
 
 // 256 divides the block, so the shuffle decoder would take 512-byte slots and return kOk with permuted rows if nothing compared the count.

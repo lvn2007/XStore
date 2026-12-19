@@ -406,6 +406,68 @@ TEST(FrozenColumnsTest, ADecoderAllocationFailureIsNotCorruption) {
     SetDecoderAllocationFailsForTests(false);
 }
 
+// A compressible column payload is kept as zstd frames over groups of streams (FLAG_ZSTD_COLUMNS) and every read path decodes it; the flag is refused on
+// the other methods.
+TEST(FrozenColumnsTest, AZstdFrameOverTheColumnPayloadRoundTripsAndOnlyColumnsMayCarryTheFlag) {
+    const RowLayout layout = MakeLayout(EVERY_CLASS, 256);
+    const ColumnLayout columns = ColumnsOf(layout);
+    const uint32_t rows = 400;
+    const std::string raw = Block(layout, rows, 3, Holes::kSome);
+    std::string image;
+    ASSERT_TRUE(EncodeBlock(Method::kColumns, raw.data(), static_cast<uint32_t>(raw.size()), rows, 4, &columns, image));
+    BlockHeader header;
+    std::memcpy(&header, image.data(), sizeof header);
+    ASSERT_EQ(header.flags, FLAG_ZSTD_COLUMNS) << "this block's streams repeat across columns";
+    const CellBytes want = BytesOfColumn(layout, 1);
+    std::string back(raw.size(), '\x7f');
+    ASSERT_EQ(DecodeBlock(image.data(), image.size(), static_cast<uint32_t>(raw.size()), rows, back.data(), nullptr, &want), DecodeStatus::kOk);
+    EXPECT_TRUE(KnownFlags(static_cast<uint8_t>(Method::kColumns), FLAG_ZSTD_COLUMNS));
+    EXPECT_FALSE(KnownFlags(static_cast<uint8_t>(Method::kShuffle), FLAG_ZSTD_COLUMNS));
+    EXPECT_FALSE(KnownFlags(static_cast<uint8_t>(Method::kColumns), 0x80));
+    // The same flag under another method's codec byte: refused by the flag rule (checked before the CRC).
+    header.codec = static_cast<uint8_t>(Method::kShuffle);
+    std::string forged = image;
+    std::memcpy(forged.data(), &header, sizeof header);
+    EXPECT_NE(DecodeBlock(forged.data(), forged.size(), static_cast<uint32_t>(raw.size()), rows, back.data()), DecodeStatus::kOk);
+}
+
+// The grouped payload decodes to the same rows as the plain one (whole block and one column), and a cut or flipped one never reads outside its bytes.
+TEST(FrozenColumnsTest, AGroupedPayloadDecodesLikeThePlainOneAndHostileBytesStayInBounds) {
+    const RowLayout layout = MakeLayout(EVERY_CLASS, 256);
+    const ColumnLayout cells = ColumnsOf(layout);
+    const uint32_t rows = 300, length = static_cast<uint32_t>(layout.RowLength());
+    const std::string raw = Block(layout, rows, 3, Holes::kSome);
+    std::string plain, grouped;
+    ASSERT_TRUE(EncodeColumns(raw.data(), rows, length, cells, plain));
+    ASSERT_TRUE(GroupColumns(plain, length, grouped));
+    EXPECT_LT(grouped.size(), plain.size());
+    std::string back(raw.size(), '\x7f'), back_plain(raw.size(), '\x7f');
+    ASSERT_EQ(DecodeColumns(grouped.data(), grouped.size(), rows, length, back.data(), nullptr, true), DecodeStatus::kOk);
+    ASSERT_EQ(DecodeColumns(plain.data(), plain.size(), rows, length, back_plain.data()), DecodeStatus::kOk);
+    EXPECT_EQ(back, raw);
+    EXPECT_EQ(back, back_plain);
+    for (uint32_t column = 0; column < layout.TypedColumns() + 3; ++column) {
+        const CellBytes want = BytesOfColumn(layout, column);
+        std::string one(raw.size(), '\x7f'), one_plain(raw.size(), '\x7f');
+        ASSERT_EQ(DecodeColumns(grouped.data(), grouped.size(), rows, length, one.data(), &want, true), DecodeStatus::kOk) << column;
+        ASSERT_EQ(DecodeColumns(plain.data(), plain.size(), rows, length, one_plain.data(), &want), DecodeStatus::kOk) << column;
+        EXPECT_EQ(one, one_plain) << "column " << column;
+    }
+    // Every shorter prefix is refused (the lengths in the directory and the table must add up exactly).
+    for (size_t cut = 0; cut < grouped.size(); ++cut) {
+        std::string out(raw.size(), '\0');
+        EXPECT_NE(DecodeColumns(grouped.data(), cut, rows, length, out.data(), nullptr, true), DecodeStatus::kOk) << "cut at " << cut;
+    }
+    // A flipped byte decodes (it hit data a stream carries as it is), or is refused; it never crashes or leaves the buffers.
+    std::mt19937_64 gen(41);
+    for (int round = 0; round < 3000; ++round) {
+        std::string hostile = grouped;
+        hostile[gen() % hostile.size()] ^= static_cast<char>(1u << (gen() % 8));
+        std::string out(raw.size(), '\0');
+        (void)DecodeColumns(hostile.data(), hostile.size(), rows, length, out.data(), nullptr, true);
+    }
+}
+
 // Inside an image a cell decoder that reads past its stream still reads the image, so each stream decoder is also driven alone, with buffers of exactly
 // the stream's and the cells' sizes. EncodeStream never picks kShuffledZstd (the rest stream only, decoded by DecodeColumns).
 TEST(FrozenColumnsTest, TruncatedAndFlippedStreamsOfEveryEncodingStayInBounds) {

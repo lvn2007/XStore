@@ -67,8 +67,13 @@ inline constexpr uint32_t COLUMNS_MAX_ROWS = 65535;
 
 // Writes row_count * row_length bytes to rows. kCorrupt: an inconsistent payload. Never reads outside the payload or writes outside rows.
 // Allocation failures throw std::bad_alloc (DecodeBlock turns them into kNoMemory).
+// grouped: the payload is GroupColumns' output (the block's FLAG_ZSTD_COLUMNS). With `want` only the groups holding the wanted streams are inflated.
 [[nodiscard]] DecodeStatus DecodeColumns(const char *payload, size_t size, uint32_t row_count, uint32_t row_length, char *rows,
-                                         const CellBytes *want = nullptr);
+                                         const CellBytes *want = nullptr, bool grouped = false);
+
+// Rewrites a plain column payload (EncodeColumns' output) with zstd frames over groups of FREEZE_COLUMNS_GROUP_STREAMS streams and over the directory.
+// False: the payload is not a valid one for this row length.
+[[nodiscard]] bool GroupColumns(const std::string &plain, uint32_t row_length, std::string &out);
 
 }  // namespace xstore::frozen
 
