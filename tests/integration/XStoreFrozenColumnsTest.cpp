@@ -195,6 +195,27 @@ TEST(FrozenColumnsTest, EveryEncodingRoundTripsEveryShapeOfValues) {
                     ASSERT_EQ(Low(back[i], width), values[i]) << "stream value " << i;
                     ASSERT_EQ(cell, values[i]) << "cell " << i;
                 }
+                // A prefix read: the first `limit` values come out as in the full read and nothing after them is written.
+                for (const size_t limit : {size_t{0}, size_t{1}, size_t{2}, COUNT / 3, COUNT / 2, COUNT - 1, COUNT}) {
+                    SCOPED_TRACE(testing::Message() << "limit " << limit);
+                    std::vector<uint64_t> prefix(COUNT, 0x5555555555555555ull);
+                    ASSERT_TRUE(columns::DecodeStream(encoding, data, width, prefix, limit));
+                    std::vector<char> prefix_cells((COUNT - 1) * stride + width, '\x5a');
+                    ASSERT_TRUE(columns::DecodeCells(encoding, data, width, prefix_cells.data(), stride, COUNT, limit));
+                    for (size_t i = 0; i < COUNT; ++i) {
+                        uint64_t cell = 0;
+                        std::memcpy(&cell, prefix_cells.data() + i * stride, width);
+                        if (i < limit) {
+                            ASSERT_EQ(Low(prefix[i], width), values[i]) << "stream value " << i;
+                            ASSERT_EQ(cell, values[i]) << "cell " << i;
+                        } else {
+                            ASSERT_EQ(prefix[i], 0x5555555555555555ull) << "stream value " << i << " was written";
+                            ASSERT_EQ(cell & ((width == 8 ? ~uint64_t{0} : (uint64_t{1} << (8 * width)) - 1)),
+                                      0x5a5a5a5a5a5a5a5aull & (width == 8 ? ~uint64_t{0} : (uint64_t{1} << (8 * width)) - 1))
+                                << "cell " << i << " was written";
+                        }
+                    }
+                }
             }
         }
     }
@@ -386,6 +407,29 @@ TEST(FrozenColumnsTest, AColumnImageCarriesVersion2AndVersion1IsRefused) {
     EXPECT_EQ(forged(COLUMNS_BLOCK_VERSION), DecodeStatus::kOk) << "the resealing itself must be right";
     EXPECT_EQ(forged(BLOCK_VERSION), DecodeStatus::kCorrupt) << "an image from before the stream formats changed";
     EXPECT_EQ(forged(COLUMNS_BLOCK_VERSION + 1), DecodeStatus::kCorrupt);
+}
+
+TEST(FrozenColumnsTest, ABlockReadWithARowLimitDecodesOnlyThoseRows) {
+    const RowLayout layout = MakeLayout(EVERY_CLASS, 256);
+    const ColumnLayout columns = ColumnsOf(layout);
+    constexpr uint32_t ROWS = 300;
+    const size_t row_length = layout.RowLength();
+    for (const Holes holes : {Holes::kNone, Holes::kSome, Holes::kLeading, Holes::kAllButOne}) {
+        const std::string raw = Block(layout, ROWS, 4, holes);
+        ASSERT_EQ(raw.size(), size_t{ROWS} * row_length);
+        std::string image;
+        ASSERT_TRUE(EncodeBlock(Method::kColumns, raw.data(), static_cast<uint32_t>(raw.size()), ROWS, 4, &columns, image));
+        for (const uint32_t limit : {1u, 2u, 17u, ROWS / 2, ROWS - 1, ROWS}) {
+            SCOPED_TRACE(testing::Message() << "holes " << static_cast<int>(holes) << ", limit " << limit);
+            std::string back(raw.size(), '\xa5');
+            ASSERT_EQ(DecodeBlock(image.data(), image.size(), static_cast<uint32_t>(raw.size()), ROWS, back.data(), nullptr, nullptr, limit), DecodeStatus::kOk);
+            EXPECT_EQ(back.compare(0, limit * row_length, raw, 0, limit * row_length), 0) << "the rows read are those of the whole decode";
+            for (size_t i = limit * row_length; i < back.size(); ++i) ASSERT_EQ(back[i], '\xa5') << "byte " << i << " past the limit was written";
+        }
+        std::string whole(raw.size(), '\0');   // 0 = every row, as before
+        ASSERT_EQ(DecodeBlock(image.data(), image.size(), static_cast<uint32_t>(raw.size()), ROWS, whole.data()), DecodeStatus::kOk);
+        EXPECT_EQ(whole, raw);
+    }
 }
 
 TEST(FrozenColumnsTest, ColumnsOfTakesTheFixedCellsAndLeavesInlineStrings) {

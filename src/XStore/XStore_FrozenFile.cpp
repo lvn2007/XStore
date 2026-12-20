@@ -592,9 +592,10 @@ BlockRead ReadImage(int fd, const FreezeMap &map, uint64_t block, std::string &i
     return BlockRead::kDamaged;
 }
 
-BlockRead DecodeImage(const FreezeMap &map, uint64_t block, const std::string &image, std::string &raw) {
+BlockRead DecodeImage(const FreezeMap &map, uint64_t block, const std::string &image, std::string &raw, uint32_t row_limit = 0) {
     raw.resize(static_cast<size_t>(map.geometry().ByteLength(block)));
-    switch (DecodeBlock(image.data(), image.size(), static_cast<uint32_t>(raw.size()), static_cast<uint32_t>(map.geometry().RowCount(block)), raw.data())) {
+    switch (DecodeBlock(image.data(), image.size(), static_cast<uint32_t>(raw.size()), static_cast<uint32_t>(map.geometry().RowCount(block)), raw.data(), nullptr, nullptr,
+                        row_limit)) {
         case DecodeStatus::kOk: return BlockRead::kOk;
         case DecodeStatus::kNoMemory: errno = ENOMEM; return BlockRead::kFailed;
         case DecodeStatus::kNotFrozen: ReportDamaged(map, block, "no image where the map has one"); return BlockRead::kDamaged;
@@ -623,11 +624,11 @@ void SetReadAllocationThrowsForTests(bool throws) { ReadAllocationThrows().store
 
 // No memory for the image or the rows is kFailed (ENOMEM), never an exception: background readers (the indexer pass, the WAL writer's read-back,
 // the rebuilds, the bitmap build) have no catch, and a bad_alloc there would end the process.
-BlockRead ReadBlock(int fd, const FreezeMap &map, uint64_t block, std::string &raw) try {
+BlockRead ReadBlock(int fd, const FreezeMap &map, uint64_t block, std::string &raw, uint32_t row_limit) try {
     if (ReadAllocationThrows().load(std::memory_order_relaxed)) throw std::bad_alloc();
     thread_local std::string image;
     const BlockRead read = ReadImage(fd, map, block, image);
-    return read != BlockRead::kOk ? read : DecodeImage(map, block, image, raw);
+    return read != BlockRead::kOk ? read : DecodeImage(map, block, image, raw, row_limit);
 } catch (const std::bad_alloc &) {
     errno = ENOMEM;
     return BlockRead::kFailed;
@@ -1118,7 +1119,9 @@ ssize_t PreadRaw(int fd, const FreezeMap &map, void *buf, size_t len, off_t offs
         const uint64_t block_begin = g.ByteOffset(block), block_end = block_begin + g.ByteLength(block);
         const size_t in_block = static_cast<size_t>(std::min<uint64_t>(len - done, block_end - pos));
         if (map.IsFrozen(block)) {
-            switch (ReadBlock(fd, map, block, raw)) {
+            // Only the rows up to the request's end are decoded; the bytes of `raw` after them are stale and never copied.
+            const uint64_t needed_rows = (pos - block_begin + in_block + g.row_length - 1) / g.row_length;
+            switch (ReadBlock(fd, map, block, raw, needed_rows >= g.RowCount(block) ? 0u : static_cast<uint32_t>(needed_rows))) {
                 case BlockRead::kOk: std::memcpy(out + done, raw.data() + (pos - block_begin), in_block); break;
                 case BlockRead::kDamaged: std::memset(out + done, 0, in_block); break;   // absent, like MaterializeRows
                 case BlockRead::kFailed: return -1;                                        // errno from the read, or ENOMEM
@@ -1191,7 +1194,8 @@ const char *MaterializeRowsInto(const FreezeMap &map, const char *mapped_base, u
             if (want != nullptr) partial_blocks.fetch_add(1, std::memory_order_relaxed);
             const DecodeStatus status = !length_ok ? DecodeStatus::kCorrupt
                                                    : DecodeBlock(mapped_base + g.ByteOffset(block), static_cast<size_t>(image_length),
-                                                                 static_cast<uint32_t>(g.ByteLength(block)), static_cast<uint32_t>(g.RowCount(block)), target, nullptr, want);
+                                                                 static_cast<uint32_t>(g.ByteLength(block)), static_cast<uint32_t>(g.RowCount(block)), target, nullptr, want,
+                                                                 whole ? 0u : static_cast<uint32_t>(stop - first));   // rows past `stop` are never read
             if (status == DecodeStatus::kNoMemory) throw std::bad_alloc();   // a failure, never absent rows
             if (status != DecodeStatus::kOk) {
                 ReportDamaged(map, block, !length_ok ? "image length out of bounds" : "image corrupt");

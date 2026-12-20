@@ -84,8 +84,10 @@ struct CellBytes {
 // With `want`, a columns image decodes the rest stream and only the column streams that hold those bytes (or byte 0); the other cells of raw_out
 // keep what they held. The other methods decode everything. So a `want` reader reads numbers (and inline strings) only: the text of a string or bytes
 // value in the row's tail can lie in bytes another column's stream holds (a wider row's cells), and is then not decoded.
+// With `row_limit` (0 = all) a columns image decodes only its first row_limit rows; the other bytes of raw_out keep what they held. The other methods
+// decode everything.
 [[nodiscard]] DecodeStatus DecodeBlock(const char *image, size_t image_size, uint32_t expected_raw_length, uint32_t expected_row_count, char *raw_out,
-                                       uint64_t *sequence_out = nullptr, const CellBytes *want = nullptr);
+                                       uint64_t *sequence_out = nullptr, const CellBytes *want = nullptr, uint32_t row_limit = 0);
 
 // Tests: every DecodeBlock returns kNoMemory while set.
 void SetDecoderAllocationFailsForTests(bool fails);

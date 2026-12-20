@@ -1694,6 +1694,54 @@ TEST_F(FrozenFileTest, MaterializeRowsIntoWritesAtDstAndCountsTheFrozenBlocksItD
     munmap(mapped, snapshot.size());
 }
 
+// PreadRaw decodes a columns block only up to the request's last row: any byte range, in a block or across two, reads as the raw bytes.
+TEST_F(FrozenFileTest, PreadRawOfAnyRangeThroughColumnsBlocksEqualsTheRawBytes) {
+    ColumnLayout columns;
+    for (uint16_t at = 8; at + 8 <= ROW_LENGTH; at += 8) columns.typed.push_back({at, 8, false});
+    Options options;
+    options.methods = MethodBit(Method::kColumns);
+    options.columns = &columns;
+    for (const uint64_t b : Blocks{0, 2, 3}) ASSERT_EQ(FreezeBlock(fd, *map, b, options), FreezeResult::kFrozen);
+    std::mt19937 gen(9);
+    for (int i = 0; i < 400; ++i) {
+        const uint64_t length = i % 4 == 0 ? 1 + gen() % 64 : 1 + gen() % 20000;
+        const uint64_t offset = gen() % (snapshot.size() - length);
+        std::string got(length, '\x7f');
+        ASSERT_EQ(PreadRaw(fd, *map, got.data(), got.size(), static_cast<off_t>(offset)), static_cast<ssize_t>(length)) << "offset " << offset << " length " << length;
+        ASSERT_EQ(got, snapshot.substr(offset, length)) << "offset " << offset << " length " << length;
+    }
+    for (const uint64_t b : Blocks{0, 2, 3}) ASSERT_TRUE(ThawBlock(fd, *map, b));
+}
+// A range that ends inside a columns block decodes only the rows up to its end; the scratch is poisoned, so a row read past the limit would show.
+TEST_F(FrozenFileTest, ARangeEndingInsideAColumnsBlockReadsTheSameRowsAsTheWholeBlock) {
+    const Geometry g = Geometry::For(ROW_LENGTH);
+    void *mapped = mmap(nullptr, snapshot.size(), PROT_READ, MAP_SHARED, fd, 0);
+    ASSERT_NE(mapped, MAP_FAILED);
+    ColumnLayout columns;
+    for (uint16_t at = 8; at + 8 <= ROW_LENGTH; at += 8) columns.typed.push_back({at, 8, false});
+    Options options;
+    options.methods = MethodBit(Method::kColumns);
+    options.columns = &columns;
+    for (const uint64_t b : Blocks{2, 3}) ASSERT_EQ(FreezeBlock(fd, *map, b, options), FreezeResult::kFrozen);
+    ASSERT_TRUE(map->IsFrozen(2) && map->IsFrozen(3));
+    const uint64_t first_of_2 = g.FirstRow(2), rows_of_2 = g.RowCount(2);
+    const std::vector<std::pair<uint64_t, uint64_t>> ranges = {
+        {first_of_2, 1},                                     // the first row of the block: one row decoded
+        {first_of_2 + 7, 1},                                 // a row in the front
+        {first_of_2 + rows_of_2 / 2, 3},                     // a row in the middle
+        {first_of_2 + rows_of_2 - 1, 1},                     // the last row
+        {first_of_2 + 5, rows_of_2 - 5 + 4},                 // from inside block 2 into block 3's first rows
+        {first_of_2 + rows_of_2 - 2, 2 + g.RowCount(3) / 3}, // the end of block 2, the front third of block 3
+    };
+    for (const auto &[first, count] : ranges) {
+        const size_t bytes = static_cast<size_t>(count * ROW_LENGTH);
+        std::string out(bytes, '\x7f');
+        (void)MaterializeRowsInto(*map, static_cast<const char *>(mapped), first, count, out.data(), nullptr, true);
+        EXPECT_EQ(out, snapshot.substr(first * ROW_LENGTH, bytes)) << "rows " << first << "+" << count;
+    }
+    for (const uint64_t b : Blocks{2, 3}) ASSERT_TRUE(ThawBlock(fd, *map, b));
+    munmap(mapped, snapshot.size());
+}
 // F1 and F4: a damaged image reads as zeros (absent) and its neighbours as their rows; an image length from disk that points far past the block (and
 // the mapping) is refused before the decoder reads anything.
 TEST_F(FrozenFileTest, MaterializeRowsReadsADamagedOrHostileBlockAsAbsent) {

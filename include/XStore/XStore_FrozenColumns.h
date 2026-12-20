@@ -71,8 +71,10 @@ inline constexpr uint32_t COLUMNS_MAX_ROWS = 65535;
 // Writes row_count * row_length bytes to rows. kCorrupt: an inconsistent payload. Never reads outside the payload or writes outside rows.
 // Allocation failures throw std::bad_alloc (DecodeBlock turns them into kNoMemory).
 // grouped: the payload is GroupColumns' output (the block's FLAG_ZSTD_COLUMNS). With `want` only the groups holding the wanted streams are inflated.
+// row_limit (0 = all): only the first row_limit rows are written, the other bytes of rows keep what they held. A stream decodes just its first
+// row_limit values, so a read of one row near the start of a block costs a fraction of the whole block; the unread rest is covered by the image CRC.
 [[nodiscard]] DecodeStatus DecodeColumns(const char *payload, size_t size, uint32_t row_count, uint32_t row_length, char *rows,
-                                         const CellBytes *want = nullptr, bool grouped = false);
+                                         const CellBytes *want = nullptr, bool grouped = false, uint32_t row_limit = 0);
 
 // Rewrites a plain column payload (EncodeColumns' output) with zstd frames over groups of FREEZE_COLUMNS_GROUP_STREAMS streams and over the directory.
 // False: the payload is not a valid one for this row length.
@@ -92,9 +94,10 @@ namespace xstore::frozen::columns {
 // decimal form, one residual class only, a width the encoding lacks) or the values are empty or more than 65535.
 [[nodiscard]] bool EncodeStreamAs(Encoding encoding, std::span<const uint64_t> values, unsigned width, std::string &out);
 // Decodes values.size() values; only their low `width` bytes are meaningful. False: data is not a stream of this encoding, width and count.
-[[nodiscard]] bool DecodeStream(Encoding encoding, std::string_view data, unsigned width, std::span<uint64_t> values);
+// limit: only the first `limit` values are written (the stream's whole length is still checked, except that a Huffman stream's trailing bytes are not).
+[[nodiscard]] bool DecodeStream(Encoding encoding, std::string_view data, unsigned width, std::span<uint64_t> values, size_t limit = SIZE_MAX);
 
-// The same values written where a block wants them: the low `width` bytes of value i at first + i * stride.
-[[nodiscard]] bool DecodeCells(Encoding encoding, std::string_view data, unsigned width, char *first, size_t stride, size_t count);
+// The same values written where a block wants them: the low `width` bytes of value i at first + i * stride (the first `limit` of count values).
+[[nodiscard]] bool DecodeCells(Encoding encoding, std::string_view data, unsigned width, char *first, size_t stride, size_t count, size_t limit = SIZE_MAX);
 
 }  // namespace xstore::frozen::columns

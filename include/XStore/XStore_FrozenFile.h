@@ -131,7 +131,8 @@ enum class SettleResult { kNothing, kSettled, kFailed };
 // both (the image is the only copy of the rows).
 enum class BlockRead { kOk, kDamaged, kFailed };
 // The raw rows of a frozen block (header and CRC verified); `raw` is unspecified unless kOk.
-[[nodiscard]] BlockRead ReadBlock(int fd, const FreezeMap &map, uint64_t block, std::string &raw);
+// row_limit (0 = all): a columns block decodes only its first row_limit rows; the rest of `raw` is stale.
+[[nodiscard]] BlockRead ReadBlock(int fd, const FreezeMap &map, uint64_t block, std::string &raw, uint32_t row_limit = 0);
 [[nodiscard]] bool ReadBlockRaw(int fd, const FreezeMap &map, uint64_t block, std::string &raw);   // ReadBlock(...) == kOk
 // Tests: while set, every ReadBlock fails as if its allocation threw std::bad_alloc (kFailed, ENOMEM).
 void SetReadAllocationThrowsForTests(bool throws);
