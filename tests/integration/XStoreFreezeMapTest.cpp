@@ -476,7 +476,7 @@ TEST_F(FreezeMapFiles, RebuildTreatsAnImpossibleHeaderAsADamagedFrozenBlock) {
         bool decodable;   // whether the decoder alone would still accept the bytes as a whole-block image
     };
     const std::vector<Case> cases = {
-        {1, "version", [](BlockHeader &h) { h.version = BLOCK_VERSION + 1; }, false},
+        {1, "version", [](BlockHeader &h) { h.version = BlockVersionOf(h.codec) + 1; }, false},
         {2, "codec", [](BlockHeader &h) { h.codec = 9; }, false},
         {3, "flags", [](BlockHeader &h) { h.flags = 0x80; }, false},
         {4, "raw_length", [](BlockHeader &h) { h.raw_length -= 1408; }, false},

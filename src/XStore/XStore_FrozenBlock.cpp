@@ -172,8 +172,8 @@ bool EncodeBlock(Method method, const char *rows, uint32_t raw_length, uint32_t 
     if (payload > UINT32_MAX) return false;
     BlockHeader header{};
     header.magic = BLOCK_MAGIC;
-    header.version = BLOCK_VERSION;
     header.codec = static_cast<uint8_t>(method);
+    header.version = BlockVersionOf(header.codec);
     header.flags = flags;
     header.sequence = sequence;
     header.row_count = row_count;
@@ -197,7 +197,7 @@ DecodeStatus DecodeBlock(const char *image, size_t image_size, uint32_t expected
     if (image_size < BLOCK_HEADER_BYTES) return DecodeStatus::kCorrupt;
     BlockHeader header;
     std::memcpy(&header, image, sizeof header);
-    if (header.version != BLOCK_VERSION || !KnownFlags(header.codec, header.flags) || header.raw_length != expected_raw_length || header.row_count != expected_row_count ||
+    if (header.version != BlockVersionOf(header.codec) || !KnownFlags(header.codec, header.flags) || header.raw_length != expected_raw_length || header.row_count != expected_row_count ||
         header.compressed_length > image_size - BLOCK_HEADER_BYTES) {
         return DecodeStatus::kCorrupt;
     }

@@ -14,7 +14,10 @@ namespace xstore::frozen::columns {
 
 enum class Encoding : uint8_t {
     kRaw = 0, kConstant = 1, kRunLength = 2, kDictionary = 3, kDecimalFor = 4, kDecimalDelta = 5, kIntegerFor = 6, kIntegerDelta = 7,
-    kShuffledZstd = 8   // the rest stream only
+    kShuffledZstd = 8,   // the rest stream only
+    // The four integer and decimal encodings with their residuals Huffman-coded: a code over the bit length of each residual, then its bits below
+    // the leading one. Smaller than packed residuals where the values are not uniform (volumes, steps), and a one-column read skips the zstd frame.
+    kIntegerForH = 9, kIntegerDeltaH = 10, kDecimalForH = 11, kDecimalDeltaH = 12
 };
 
 // What won a column stream's last full search. width 0: no record. offset is filled by EncodeColumns.
@@ -85,6 +88,9 @@ namespace xstore::frozen::columns {
 [[nodiscard]] Encoding EncodeStream(std::span<const uint64_t> values, unsigned width, std::string &out, StreamHint *hint = nullptr,
                                     bool search = true);
 
+// The same values in one named encoding, for tests and tools (the freezer searches). False: the encoding does not apply (not all values equal, no
+// decimal form, one residual class only, a width the encoding lacks) or the values are empty or more than 65535.
+[[nodiscard]] bool EncodeStreamAs(Encoding encoding, std::span<const uint64_t> values, unsigned width, std::string &out);
 // Decodes values.size() values; only their low `width` bytes are meaningful. False: data is not a stream of this encoding, width and count.
 [[nodiscard]] bool DecodeStream(Encoding encoding, std::string_view data, unsigned width, std::span<uint64_t> values);
 

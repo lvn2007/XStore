@@ -56,7 +56,7 @@ bool ImageFits(const Geometry &g, uint64_t block, uint64_t image_length) { retur
 
 // Everything the header of a freezable block's image must say, checked without reading the payload (the magic is checked by the caller).
 bool PlausibleHeader(const Geometry &g, uint64_t block, const BlockHeader &h) {
-    return h.version == BLOCK_VERSION && KnownCodec(h.codec) && KnownFlags(h.codec, h.flags) && h.raw_length == g.ByteLength(block) && h.row_count == g.RowCount(block) &&
+    return h.version == BlockVersionOf(h.codec) && KnownCodec(h.codec) && KnownFlags(h.codec, h.flags) && h.raw_length == g.ByteLength(block) && h.row_count == g.RowCount(block) &&
            ImageFits(g, block, uint64_t{BLOCK_HEADER_BYTES} + h.compressed_length);
 }
 

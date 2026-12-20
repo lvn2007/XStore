@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -62,9 +63,11 @@ TEST(FrozenColumnsTest, DecimalsAreStoredAsScaledIntegers) {
         price += static_cast<double>(static_cast<int>(gen() % 5) - 2) / 100.0;
         walk.push_back(Bits(std::round(price * 100.0) / 100.0));
     }
-    EXPECT_EQ(RoundTrip(jumps, 8), Encoding::kDecimalFor);
+    const Encoding jumped = RoundTrip(jumps, 8);
+    EXPECT_TRUE(jumped == Encoding::kDecimalFor || jumped == Encoding::kDecimalForH) << static_cast<int>(jumped);
     const Encoding walked = RoundTrip(walk, 8);
-    EXPECT_TRUE(walked == Encoding::kDecimalDelta || walked == Encoding::kDecimalFor);
+    EXPECT_TRUE(walked == Encoding::kDecimalDelta || walked == Encoding::kDecimalFor || walked == Encoding::kDecimalDeltaH || walked == Encoding::kDecimalForH)
+        << static_cast<int>(walked);
 }
 
 TEST(FrozenColumnsTest, SpecialDoublesAmongDecimalsSurvive) {
@@ -135,6 +138,147 @@ TEST(FrozenColumnsTest, EveryBitWidthAtShortAndLongCounts) {
     }
 }
 
+// A value of a long-tailed distribution (a volume): mostly small, sometimes ten times the mean.
+uint64_t LongTailed(std::mt19937_64 &gen, double mean) {
+    return static_cast<uint64_t>(-std::log(static_cast<double>(gen() >> 11) * (1.0 / 9007199254740992.0) + 1e-12) * mean);
+}
+
+TEST(FrozenColumnsTest, EveryEncodingRoundTripsEveryShapeOfValues) {
+    constexpr size_t COUNT = 300;
+    std::mt19937_64 gen(31);
+    struct Shape {
+        const char *name;
+        std::vector<uint64_t> values;
+    };
+    std::vector<Shape> shapes;
+    const auto add = [&](const char *name, auto value) {
+        std::vector<uint64_t> values(COUNT);
+        for (size_t i = 0; i < COUNT; ++i) values[i] = value(i, i == 0 ? uint64_t{0} : values[i - 1]);
+        shapes.push_back({name, std::move(values)});
+    };
+    add("constant", [](size_t, uint64_t) { return uint64_t{77}; });
+    add("ramp", [](size_t i, uint64_t) { return 1000 + 3 * i; });
+    add("counter", [&](size_t i, uint64_t before) { return i == 0 ? uint64_t{5000} : before + 1 + gen() % 18; });
+    add("signed steps", [&](size_t i, uint64_t before) { return i == 0 ? uint64_t{200} : before + (gen() % 7) - 3; });
+    add("long tailed", [&](size_t, uint64_t) { return LongTailed(gen, 300); });
+    add("few values", [&](size_t, uint64_t) { return gen() % 5 * 11; });
+    add("runs", [](size_t i, uint64_t) { return i / 40 * 17; });
+    add("wide random", [&](size_t, uint64_t) { return gen(); });
+    add("extremes", [](size_t i, uint64_t) {
+        return static_cast<uint64_t>(i % 2 == 0 ? std::numeric_limits<int64_t>::min() : std::numeric_limits<int64_t>::max());
+    });
+    add("decimal walk", [&](size_t i, uint64_t before) {
+        return i == 0 ? Bits(100.0) : Bits(std::round((std::bit_cast<double>(before) + static_cast<double>(static_cast<int>(gen() % 9) - 4) / 100.0) * 100.0) / 100.0);
+    });
+    add("decimal tail", [&](size_t, uint64_t) { return Bits(static_cast<double>(LongTailed(gen, 300)) / 100.0); });
+    add("decimal runs", [](size_t i, uint64_t) { return Bits(static_cast<double>(i / 60) * 0.5); });
+
+    std::array<int, 13> accepted{};
+    for (const Shape &shape : shapes) {
+        for (const unsigned width : {1u, 2u, 4u, 8u}) {
+            std::vector<uint64_t> values = shape.values;
+            for (uint64_t &v : values) v = Low(v, width);
+            for (int e = 0; e <= 12; ++e) {
+                const Encoding encoding = static_cast<Encoding>(e);
+                std::string data;
+                if (!columns::EncodeStreamAs(encoding, values, width, data)) continue;
+                ++accepted[e];
+                SCOPED_TRACE(testing::Message() << shape.name << ", width " << width << ", encoding " << e);
+                std::vector<uint64_t> back(COUNT, 0x5555555555555555ull);
+                ASSERT_TRUE(columns::DecodeStream(encoding, data, width, back));
+                const size_t stride = width + 5;
+                std::vector<char> cells((COUNT - 1) * stride + width, '\x5a');
+                ASSERT_TRUE(columns::DecodeCells(encoding, data, width, cells.data(), stride, COUNT));
+                for (size_t i = 0; i < COUNT; ++i) {
+                    uint64_t cell = 0;
+                    std::memcpy(&cell, cells.data() + i * stride, width);
+                    ASSERT_EQ(Low(back[i], width), values[i]) << "stream value " << i;
+                    ASSERT_EQ(cell, values[i]) << "cell " << i;
+                }
+            }
+        }
+    }
+    for (int e = 0; e <= 12; ++e) {
+        if (e != static_cast<int>(Encoding::kShuffledZstd)) EXPECT_GT(accepted[e], 0) << "encoding " << e << " was never exercised";
+    }
+    EXPECT_EQ(accepted[static_cast<int>(Encoding::kShuffledZstd)], 0) << "the rest stream's encoding is not a value stream's";
+}
+
+TEST(FrozenColumnsTest, HuffmanResidualsBeatPackedOnesOnALongTailAndTheSearchTakesThem) {
+    std::mt19937_64 gen(41);
+    std::vector<uint64_t> volumes(500);
+    for (uint64_t &v : volumes) v = LongTailed(gen, 300);
+    std::string packed, coded;
+    ASSERT_TRUE(columns::EncodeStreamAs(Encoding::kIntegerFor, volumes, 8, packed));
+    ASSERT_TRUE(columns::EncodeStreamAs(Encoding::kIntegerForH, volumes, 8, coded));
+    EXPECT_LT(coded.size(), packed.size() * 92 / 100) << "the code over bit lengths follows the tail where fixed width pays for the longest value";
+    std::string found;
+    const Encoding chosen = columns::EncodeStream(volumes, 8, found);
+    EXPECT_GE(static_cast<int>(chosen), static_cast<int>(Encoding::kIntegerForH)) << static_cast<int>(chosen);
+    EXPECT_LE(found.size(), coded.size());
+    // One residual class only has nothing to code: the packed encoding stays the answer, and the Huffman one declines.
+    std::string unused;
+    EXPECT_FALSE(columns::EncodeStreamAs(Encoding::kIntegerForH, std::vector<uint64_t>(50, 9), 8, unused)) << "constant: one class";
+    EXPECT_TRUE(columns::EncodeStreamAs(Encoding::kIntegerForH, std::vector<uint64_t>{4, 4, 4, 4, 4, 4, 5}, 8, unused)) << "two classes";
+}
+
+TEST(FrozenColumnsTest, RunValuesAreKeptAsASmallSubStreamNotEightBytesEach) {
+    std::vector<uint64_t> runs(500);
+    for (size_t i = 0; i < runs.size(); ++i) runs[i] = Bits(static_cast<double>(i / 50 % 4) * 0.25);   // ten runs
+    std::string data;
+    ASSERT_TRUE(columns::EncodeStreamAs(Encoding::kRunLength, runs, 8, data));
+    EXPECT_LT(data.size(), 48u) << "u16 count, ten one-byte lengths, the values as a decimal sub-stream";
+    std::vector<uint64_t> back(runs.size());
+    ASSERT_TRUE(columns::DecodeStream(Encoding::kRunLength, data, 8, back));
+    EXPECT_EQ(back, runs);
+}
+
+TEST(FrozenColumnsTest, StepsInOneDirectionDoNotPayForTheZigzagBit) {
+    std::mt19937_64 gen(43);
+    std::vector<uint64_t> counter(500);
+    counter[0] = 29899859;
+    for (size_t i = 1; i < counter.size(); ++i) counter[i] = counter[i - 1] + 1 + gen() % 18;   // steps 1..18: 5 bits once the smallest step is taken off
+    std::string data;
+    ASSERT_TRUE(columns::EncodeStreamAs(Encoding::kIntegerDelta, counter, 8, data));
+    EXPECT_LT(data.size(), 500u * 5 / 8 + 24) << "zigzag would need 6 bits a step";
+    std::vector<uint64_t> back(counter.size());
+    ASSERT_TRUE(columns::DecodeStream(Encoding::kIntegerDelta, data, 8, back));
+    EXPECT_EQ(back, counter);
+}
+
+// A Huffman stream is [bits][varint base][class count][nibble code lengths][bit stream]; the tables below are hand-damaged.
+TEST(FrozenColumnsTest, DamagedHuffmanTablesAreRefused) {
+    std::mt19937_64 gen(47);
+    std::vector<uint64_t> volumes(300);
+    for (uint64_t &v : volumes) v = LongTailed(gen, 300);
+    std::string data;
+    ASSERT_TRUE(columns::EncodeStreamAs(Encoding::kIntegerForH, volumes, 8, data));
+    size_t classes_at = 1;
+    while ((static_cast<uint8_t>(data[classes_at]) & 0x80) != 0) ++classes_at;   // the base's varint
+    ++classes_at;
+    const size_t classes = static_cast<uint8_t>(data[classes_at]);
+    ASSERT_GE(classes, 3u);
+    std::vector<uint64_t> back(volumes.size());
+    ASSERT_TRUE(columns::DecodeStream(Encoding::kIntegerForH, data, 8, back));
+    const auto refused = [&](const std::string &damaged) { return !columns::DecodeStream(Encoding::kIntegerForH, damaged, 8, back); };
+    std::string over = data;   // every class at length 1: more code space than there is
+    for (size_t i = 0; i < (classes + 1) / 2; ++i) over[classes_at + 1 + i] = static_cast<char>(0x11);
+    EXPECT_TRUE(refused(over)) << "over-subscribed";
+    std::string long_codes = data;   // lengths of 15
+    for (size_t i = 0; i < (classes + 1) / 2; ++i) long_codes[classes_at + 1 + i] = static_cast<char>(0xff);
+    EXPECT_TRUE(refused(long_codes)) << "lengths beyond the limit";
+    std::string none = data;
+    none[classes_at] = 0;
+    EXPECT_TRUE(refused(none)) << "no classes";
+    std::string many = data;
+    many[classes_at] = static_cast<char>(66);
+    EXPECT_TRUE(refused(many)) << "more classes than a 64-bit value has";
+    std::string unused = data;   // every length zero: no code at all
+    for (size_t i = 0; i < (classes + 1) / 2; ++i) unused[classes_at + 1 + i] = 0;
+    EXPECT_TRUE(refused(unused)) << "no code";
+    EXPECT_TRUE(refused(data + std::string(1, '\0'))) << "a byte more than the bits need";
+}
+
 TEST(FrozenColumnsTest, AStreamOfTheWrongLengthIsRefused) {
     std::vector<uint64_t> values(400);
     for (size_t i = 0; i < values.size(); ++i) values[i] = i;
@@ -143,7 +287,8 @@ TEST(FrozenColumnsTest, AStreamOfTheWrongLengthIsRefused) {
     std::vector<uint64_t> back(values.size());
     EXPECT_FALSE(columns::DecodeStream(encoding, std::string_view(data).substr(0, data.size() - 1), 8, back));
     EXPECT_FALSE(columns::DecodeStream(encoding, data + "x", 8, back));
-    for (int e = 0; e <= 9; ++e) EXPECT_FALSE(columns::DecodeStream(static_cast<Encoding>(e), "", 8, back)) << "empty, encoding " << e;
+    for (int e = 0; e <= 12; ++e) EXPECT_FALSE(columns::DecodeStream(static_cast<Encoding>(e), "", 8, back)) << "empty, encoding " << e;
+    EXPECT_FALSE(columns::DecodeStream(static_cast<Encoding>(13), data, 8, back)) << "no such encoding";
 }
 
 TEST(FrozenColumnsTest, AnUnsupportedWidthIsRefused) {
@@ -219,6 +364,28 @@ size_t BlockRoundTrip(const std::string &raw, uint32_t rows, const ColumnLayout 
     EXPECT_EQ(DecodeBlock(image.data(), image.size(), static_cast<uint32_t>(raw.size()), rows, back.data()), DecodeStatus::kOk);
     EXPECT_EQ(back, raw);
     return image.size();
+}
+
+TEST(FrozenColumnsTest, AColumnImageCarriesVersion2AndVersion1IsRefused) {
+    const RowLayout layout = MakeLayout(EVERY_CLASS, 256);
+    const ColumnLayout columns = ColumnsOf(layout);
+    const std::string raw = Block(layout, 300, 0, Holes::kNone);
+    std::string image;
+    ASSERT_TRUE(EncodeBlock(Method::kColumns, raw.data(), static_cast<uint32_t>(raw.size()), 300, 4, &columns, image));
+    EXPECT_EQ(static_cast<uint8_t>(image[offsetof(BlockHeader, version)]), COLUMNS_BLOCK_VERSION);
+    std::string back(raw.size(), '\0');
+    ASSERT_EQ(DecodeBlock(image.data(), image.size(), static_cast<uint32_t>(raw.size()), 300, back.data()), DecodeStatus::kOk);
+    const auto forged = [&](uint8_t version) {   // the version changed and the CRC redone, so that only the version check can refuse it
+        std::string copy = image;
+        copy[offsetof(BlockHeader, version)] = static_cast<char>(version);
+        std::memset(copy.data() + offsetof(BlockHeader, crc), 0, sizeof(uint32_t));
+        const uint32_t crc = Crc32c(copy.data(), copy.size());
+        std::memcpy(copy.data() + offsetof(BlockHeader, crc), &crc, sizeof crc);
+        return DecodeBlock(copy.data(), copy.size(), static_cast<uint32_t>(raw.size()), 300, back.data());
+    };
+    EXPECT_EQ(forged(COLUMNS_BLOCK_VERSION), DecodeStatus::kOk) << "the resealing itself must be right";
+    EXPECT_EQ(forged(BLOCK_VERSION), DecodeStatus::kCorrupt) << "an image from before the stream formats changed";
+    EXPECT_EQ(forged(COLUMNS_BLOCK_VERSION + 1), DecodeStatus::kCorrupt);
 }
 
 TEST(FrozenColumnsTest, ColumnsOfTakesTheFixedCellsAndLeavesInlineStrings) {
@@ -498,11 +665,18 @@ TEST(FrozenColumnsTest, TruncatedAndFlippedStreamsOfEveryEncodingStayInBounds) {
         {Encoding::kDecimalDelta, 8, make([&](size_t i) { return decimal(i, static_cast<double>(10000 + i) / 100.0); })},
         {Encoding::kIntegerFor, 8, make([&gen](size_t) { return 1000000 + gen() % 100000; })},
         {Encoding::kIntegerDelta, 8, make([](size_t i) { return 1000 + i * 3; })},
+        // Run values kept as a decimal and as an integer sub-stream; and the four Huffman-coded encodings over skewed residuals.
+        {Encoding::kRunLength, 8, make([](size_t i) { return Bits(static_cast<double>(i / 40) * 0.25); })},
+        {Encoding::kRunLength, 4, make([](size_t i) { return 100 + i / 40; })},
+        {Encoding::kIntegerForH, 8, make([&gen](size_t) { return 5000000 + static_cast<uint64_t>(-std::log((gen() >> 11) * (1.0 / 9007199254740992.0) + 1e-12) * 300); })},
+        {Encoding::kIntegerDeltaH, 8, make([&gen](size_t i) { return 7000 + i * 9 + gen() % 6; })},
+        {Encoding::kDecimalForH, 8, make([&](size_t i) { return decimal(i, static_cast<double>(static_cast<uint64_t>(-std::log((gen() >> 11) * (1.0 / 9007199254740992.0) + 1e-12) * 300)) / 10.0); })},
+        {Encoding::kDecimalDeltaH, 8, make([&](size_t i) { return decimal(i, static_cast<double>(10000 + i * 5 + gen() % 9) / 100.0); })},
     };
     for (const Case &c : cases) {
         SCOPED_TRACE(testing::Message() << "encoding " << static_cast<int>(c.encoding) << ", width " << c.width);
         std::string data;
-        ASSERT_EQ(columns::EncodeStream(c.values, c.width, data), c.encoding);
+        ASSERT_TRUE(columns::EncodeStreamAs(c.encoding, c.values, c.width, data));
         const size_t stride = c.width + 3;
         std::vector<uint64_t> back(COUNT);
         std::vector<char> cells((COUNT - 1) * stride + c.width);

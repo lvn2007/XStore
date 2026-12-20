@@ -15,7 +15,8 @@ struct ColumnLayout;   // XStore_FrozenColumns.h
 struct ColumnHints;    // XStore_FrozenColumns.h
 
 inline constexpr uint8_t BLOCK_MAGIC = 0xFB;
-inline constexpr uint8_t BLOCK_VERSION = 1;
+inline constexpr uint8_t BLOCK_VERSION = 1;          // zstd and shuffle images
+inline constexpr uint8_t COLUMNS_BLOCK_VERSION = 2;  // column images: varint stream headers, run lengths, min-delta and Huffman residuals (2026-12-20); a column image of version 1 reads as corrupt
 inline constexpr size_t BLOCK_HEADER_BYTES = 64;
 
 // How a block's rows are packed. The value is the header's codec byte.
@@ -25,6 +26,8 @@ inline constexpr std::array<Method, METHOD_COUNT> METHODS = {Method::kZstdRows, 
 [[nodiscard]] constexpr uint8_t MethodBit(Method method) { return static_cast<uint8_t>(1u << (static_cast<unsigned>(method) - 1u)); }
 inline constexpr uint8_t ALL_METHODS = MethodBit(Method::kZstdRows) | MethodBit(Method::kShuffle) | MethodBit(Method::kColumns);
 [[nodiscard]] const char *MethodName(Method method);
+// The version byte an image of this codec carries.
+[[nodiscard]] constexpr uint8_t BlockVersionOf(uint8_t codec) { return codec == static_cast<uint8_t>(Method::kColumns) ? COLUMNS_BLOCK_VERSION : BLOCK_VERSION; }
 // Whether a header's codec byte names a method (the check of anything that reads headers without decoding, as the rebuild of a freeze map does).
 [[nodiscard]] constexpr bool KnownCodec(uint8_t codec) {
     return codec >= static_cast<uint8_t>(Method::kZstdRows) && codec <= static_cast<uint8_t>(Method::kColumns);
