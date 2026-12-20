@@ -43,6 +43,12 @@ FreezeMemory &Memory() {
 
 }  // namespace
 
+void xstore::frozen::ForgetFreezeChoicesForTests() {
+    FreezeMemory &memory = Memory();
+    std::lock_guard<std::mutex> lock(memory.mutex);
+    memory.by_db.clear();
+}
+
 uint32_t xstore::frozen::BlocksRememberedForTests(const std::string &db_name) {
     FreezeMemory &memory = Memory();
     std::lock_guard<std::mutex> lock(memory.mutex);

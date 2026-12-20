@@ -553,7 +553,7 @@ TEST(FrozenScanAdviseTest, TheImagePagesStartAtTheFirstPageOfTheImageAndEndAtThe
 }
 
 TEST(FrozenScanAdviseTest, WithoutFrozenBlocksTheWholeChunkIsAdvisedInOneCall) {
-    constexpr uint64_t block = 262144;   // 512-byte rows: a zone-map block of 4096 rows is cut into 8 freeze blocks of 512 rows
+    constexpr uint64_t block = kBlockBytes / xstore::frozen::Geometry::PARTS;   // 512-byte rows: a zone-map block of 4096 rows is cut into PARTS freeze blocks
     const xstore::frozen::FreezeMap map("unused.XSTORE", kRowLength, kRows);
     const Advised whole{{3 * block, 5 * block}};
     EXPECT_EQ(AdviseOf(nullptr, 3 * block, 5 * block, kRowLength), whole);
@@ -562,7 +562,7 @@ TEST(FrozenScanAdviseTest, WithoutFrozenBlocksTheWholeChunkIsAdvisedInOneCall) {
 }
 
 TEST(FrozenScanAdviseTest, AFrozenBlockInsideTheChunkIsAdvisedByItsImagePagesOnlyAndRawBlocksByTheirWholeRange) {
-    constexpr uint64_t block = 262144;
+    constexpr uint64_t block = kBlockBytes / xstore::frozen::Geometry::PARTS;
     xstore::frozen::FreezeMap map("unused.XSTORE", kRowLength, kRows);
     map.SetFrozen(5, 10000, 1);   // three pages of image, 61 pages of hole behind it
     EXPECT_EQ(AdviseOf(&map, 3 * block, 6 * block, kRowLength), (Advised{{3 * block, 2 * block}, {5 * block, 3 * kPage}, {6 * block, 3 * block}}));
@@ -572,7 +572,7 @@ TEST(FrozenScanAdviseTest, AFrozenBlockInsideTheChunkIsAdvisedByItsImagePagesOnl
 }
 
 TEST(FrozenScanAdviseTest, FrozenBlocksAtTheChunkEdgesLeaveNoRawCallAndAChunkThatStartsInsideOneAdvisesItsWholeImage) {
-    constexpr uint64_t block = 262144;
+    constexpr uint64_t block = kBlockBytes / xstore::frozen::Geometry::PARTS;
     xstore::frozen::FreezeMap map("unused.XSTORE", kRowLength, kRows);
     map.SetFrozen(2, 100, 1);
     map.SetFrozen(3, 100, 2);
@@ -596,7 +596,7 @@ TEST(FrozenScanAdviseTest, AnImageThatSharesItsFirstPageWithTheBlockBeforeIsAdvi
 }
 
 TEST(FrozenScanAdviseTest, ALengthThatCannotBeRightIsClampedToTheBlockAndAFailedOrForeignMapAdvisesTheWholeChunk) {
-    constexpr uint64_t block = 262144;
+    constexpr uint64_t block = kBlockBytes / xstore::frozen::Geometry::PARTS;
     xstore::frozen::FreezeMap map("unused.XSTORE", kRowLength, kRows);
     map.SetFrozen(5, 0xFFFFFFFFu, 1);
     const Advised clamped = AdviseOf(&map, 4 * block, 3 * block, kRowLength);

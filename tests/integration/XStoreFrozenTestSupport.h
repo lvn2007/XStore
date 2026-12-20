@@ -36,7 +36,10 @@ using namespace xstore_test;
 // so the data starts on a zone-map block (and freeze block) boundary. SetUp asserts it.
 constexpr unsigned long long T0 = 1592221952ULL;
 constexpr unsigned short YEAR = 2020;
-constexpr uint64_t ROW_COUNT = 40000;   // 2.4 zone-map blocks of 128-byte rows (16384 rows each); a freeze block is 2048 rows
+// A freeze block holds FREEZE_BLOCK_ROWS rows of 128 bytes: 2048 with 8 parts, 4096 with 4. The fixture is 20 freeze blocks less 960 rows (40000 rows with 8 parts),
+// so every part count gives the same number of blocks (some tests freeze more than FREEZE_BATCH_BLOCKS of them) and the last block ends in holes.
+constexpr uint64_t FREEZE_BLOCK_ROWS = 16384 / xstore::frozen::Geometry::PARTS;
+constexpr uint64_t ROW_COUNT = 20 * FREEZE_BLOCK_ROWS - 960;   // zone-map blocks are 16384 rows each
 constexpr short ROW_LENGTH = 128;
 
 inline XStore_Proto::RowData RowOf(uint64_t i) {
@@ -73,6 +76,7 @@ protected:
         const uint8_t methods = MethodsFromEnvironment();
         ASSERT_NE(methods, 0) << BAD_METHOD_MESSAGE;
         xstore::frozen::SetOfferedMethodsForTests(methods);
+        xstore::frozen::ForgetFreezeChoicesForTests();   // the last test's chosen method would skip every block of a narrower offer
         const TimeStruct ts(static_cast<std::time_t>(T0), XStore_Proto::SECOND);
         ASSERT_EQ(ts.year, YEAR);
         ASSERT_EQ((T0 - static_cast<unsigned long long>(ts.first_epoch)) % RowsPerBlock(ROW_LENGTH), 0u) << "T0 must start a zone-map block";
@@ -205,7 +209,7 @@ protected:
         probes.push_back({"range-streamed", [this](const char *db) { return RangeQuery(*store, T0, T0 + ROW_COUNT - 1, db, true).SerializeAsString(); }});
         probes.push_back({"unary-queries", [this](const char *db) {
             std::string all;
-            for (const uint64_t i : {0ull, 1ull, 13ull, 2047ull, 2048ull, 2049ull, 16383ull, 16384ull, 30000ull, 39999ull}) {
+            for (const uint64_t i : std::initializer_list<uint64_t>{0, 1, 13, FREEZE_BLOCK_ROWS - 1, FREEZE_BLOCK_ROWS, FREEZE_BLOCK_ROWS + 1, 16383, 16384, 30000, ROW_COUNT - 1}) {
                 XStore_Proto::UnaryQuery_REP rep;
                 store->UnaryQuery(T0 + i, db, &rep);
                 all += rep.SerializeAsString() + "|";

@@ -103,6 +103,9 @@ void FreezeBlocks(int fd, FreezeMap &map, std::span<FreezeItem> items, const Opt
 void SaveAfterRun(FreezeMap &map);
 // Blocks encoded with the choices FreezeDatabase remembers for this database (upper-case name); 0 when it remembers none.
 [[nodiscard]] uint32_t BlocksRememberedForTests(const std::string &db_name);
+// Tests: drops what every database remembers (the method chosen last), as a restart does. The memory is per process and keyed by name, so a test that
+// narrows the offered methods would otherwise inherit the previous test's choice and skip every block until the next sampling block.
+void ForgetFreezeChoicesForTests();
 // Writes the block's raw rows back (zero pages stay holes) and settles it (see ThawBlocks). True also when the block was already raw. False: not thawed (a damaged image, an I/O
 // error, a failed file, or a retired map: callers that must tell the last one apart test map.retired() after a false return).
 // FreezeBlocks and ThawBlock throw std::bad_alloc only while no whole journal record exists (nothing was changed). Out of memory after that is

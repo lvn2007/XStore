@@ -44,6 +44,9 @@ using namespace xstore::frozen;
 namespace fs = std::filesystem;
 
 constexpr uint16_t ROW_LENGTH = 1408;
+// Blocks are named relative to a zone-map block so the tests hold for any part count: ZONE1 is the first freeze block of zone-map block 1.
+constexpr uint64_t ZONE1 = Geometry::PARTS;
+using Blocks = std::initializer_list<uint64_t>;
 
 struct CrashInjected {};
 
@@ -511,7 +514,7 @@ TEST_F(FrozenFileTest, AThawCrashedAtAnyStepIsRecoveredToTheSameRows) {
 
 // A thaw removes the .frz (a cache of the blocks) instead of rewriting it, durably and before it clears its journal.
 TEST_F(FrozenFileTest, AThawRemovesTheFrzBeforeItClearsTheJournalAndARestartRebuildsTheSameMap) {
-    for (const uint64_t block : {1u, 2u, 9u}) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
+    for (const uint64_t block : Blocks{1, 2, ZONE1 + 1}) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
     ASSERT_TRUE(FreezeMap::FrzExists(path));
     bool checked = false;
     SetStepHookForTests([&](Step step) {
@@ -523,21 +526,21 @@ TEST_F(FrozenFileTest, AThawRemovesTheFrzBeforeItClearsTheJournalAndARestartRebu
     ASSERT_TRUE(ThawBlock(fd, *map, 2));
     SetStepHookForTests({});
     EXPECT_TRUE(checked);
-    const uint32_t length_1 = map->FrozenLength(1), length_9 = map->FrozenLength(9);
-    const uint64_t sequence_1 = map->Sequence(1), sequence_9 = map->Sequence(9);
+    const uint32_t length_1 = map->FrozenLength(1), length_9 = map->FrozenLength(ZONE1 + 1);
+    const uint64_t sequence_1 = map->Sequence(1), sequence_9 = map->Sequence(ZONE1 + 1);
     Restart();
     EXPECT_EQ(map->FrozenCount(), 2u);
     EXPECT_EQ(map->FrozenLength(1), length_1);
-    EXPECT_EQ(map->FrozenLength(9), length_9);
+    EXPECT_EQ(map->FrozenLength(ZONE1 + 1), length_9);
     EXPECT_EQ(map->Sequence(1), sequence_1);
-    EXPECT_EQ(map->Sequence(9), sequence_9);
+    EXPECT_EQ(map->Sequence(ZONE1 + 1), sequence_9);
     EXPECT_EQ(ReadAllRaw(), snapshot);
 }
 
 // The removal runs only when the file may exist: after a freeze, not after another thaw.
 TEST_F(FrozenFileTest, OnlyTheFirstThawAfterASaveRemovesTheFrz) {
     int removals = 0, saves = 0;
-    for (const uint64_t block : {1u, 2u, 9u}) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
+    for (const uint64_t block : Blocks{1, 2, ZONE1 + 1}) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
     SetFaultHookForTests([&](FaultPoint point) {
         if (point == FaultPoint::kCommitRemove) ++removals;
         if (point == FaultPoint::kSave) ++saves;
@@ -550,13 +553,13 @@ TEST_F(FrozenFileTest, OnlyTheFirstThawAfterASaveRemovesTheFrz) {
     EXPECT_EQ(saves, 0) << "a thaw never saves";
     ASSERT_EQ(FreezeBlock(fd, *map, 1), FreezeResult::kFrozen);
     EXPECT_TRUE(FreezeMap::FrzExists(path));
-    ASSERT_TRUE(ThawBlock(fd, *map, 9));
+    ASSERT_TRUE(ThawBlock(fd, *map, ZONE1 + 1));
     EXPECT_EQ(removals, 2) << "the freeze wrote it again";
     EXPECT_FALSE(FreezeMap::FrzExists(path));
 }
 
 TEST_F(FrozenFileTest, AShutdownWriteBackListsExactlyTheStillFrozenBlocks) {
-    for (const uint64_t block : {1u, 2u, 9u}) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
+    for (const uint64_t block : Blocks{1, 2, ZONE1 + 1}) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
     ASSERT_TRUE(ThawBlock(fd, *map, 2));
     ASSERT_FALSE(FreezeMap::FrzExists(path));
     FreezeRegistry::Instance().SaveRemovedFrz();
@@ -1677,7 +1680,7 @@ TEST_F(FrozenFileTest, MaterializeRowsIntoWritesAtDstAndCountsTheFrozenBlocksItD
     const Geometry g = Geometry::For(ROW_LENGTH);
     void *mapped = mmap(nullptr, snapshot.size(), PROT_READ, MAP_SHARED, fd, 0);
     ASSERT_NE(mapped, MAP_FAILED);
-    for (const uint64_t b : {2ull, 3ull, 9ull}) ASSERT_EQ(FreezeBlock(fd, *map, b), FreezeResult::kFrozen);
+    for (const uint64_t b : Blocks{2, 3, ZONE1 + 1}) ASSERT_EQ(FreezeBlock(fd, *map, b), FreezeResult::kFrozen);
     const uint64_t first = g.FirstRow(2) + 5;                 // cut inside frozen block 2
     const uint64_t count = g.FirstRow(4) + 3 - first;         // through frozen block 3, into raw block 4
     const size_t bytes = static_cast<size_t>(count * ROW_LENGTH);
@@ -1776,7 +1779,7 @@ TEST_F(FrozenFileTest, ForEachDataRowFrozenVisitsEveryLiveRowOnceInOrderWhetherF
         }
         return list;
     };
-    for (const uint64_t b : {1ull, 2ull, 5ull, 7ull, 14ull}) ASSERT_EQ(FreezeBlock(fd, *map, b), FreezeResult::kFrozen);
+    for (const uint64_t b : Blocks{1, 2, ZONE1 - 1, ZONE1 + 1, 2 * ZONE1 - 2}) ASSERT_EQ(FreezeBlock(fd, *map, b), FreezeResult::kFrozen);
     for (const auto &[first, end] : {std::pair<uint64_t, uint64_t>{0, rows}, {17, rows}, {0, rows / 2}, {rows / 3 + 5, filled + 9}}) {
         std::vector<uint64_t> seen;
         EXPECT_TRUE(ForEachDataRowFrozen(path, fd, end, ROW_LENGTH, [&](uint64_t row, const char *ptr) {
@@ -1790,7 +1793,7 @@ TEST_F(FrozenFileTest, ForEachDataRowFrozenVisitsEveryLiveRowOnceInOrderWhetherF
 TEST_F(FrozenFileTest, ScanUnderReadLockHandsTheKernelRawRowsWhateverIsFrozen) {
     void *mapped = mmap(nullptr, snapshot.size(), PROT_READ, MAP_SHARED, fd, 0);
     ASSERT_NE(mapped, MAP_FAILED);
-    for (const uint64_t b : {0ull, 2ull, 3ull, 9ull}) ASSERT_EQ(FreezeBlock(fd, *map, b), FreezeResult::kFrozen);
+    for (const uint64_t b : Blocks{0, 2, 3, ZONE1 + 1}) ASSERT_EQ(FreezeBlock(fd, *map, b), FreezeResult::kFrozen);
     std::string seen;
     const uint64_t first_row = 11, count = rows - 40;
     xstore::scanlock::ScanUnderReadLock(
@@ -1810,7 +1813,12 @@ TEST_F(FrozenFileTest, ALazyBodyDecodesAndAdvisesOnlyWhatItAsksFor) {
     const Geometry g = Geometry::For(ROW_LENGTH);
     void *mapped = mmap(nullptr, snapshot.size(), PROT_READ, MAP_SHARED, fd, 0);
     ASSERT_NE(mapped, MAP_FAILED);
-    for (uint64_t b = 0; b < 15; ++b) ASSERT_EQ(FreezeBlock(fd, *map, b), FreezeResult::kFrozen);   // zone-map blocks 0 and 1; block 15 is all holes (see SetUp)
+    uint64_t zone1_frozen = 0;
+    for (uint64_t b = 0; b < 2 * ZONE1; ++b) {   // zone-map blocks 0 and 1; a block of only holes is not frozen (see SetUp)
+        if (g.FirstRow(b) >= filled) continue;
+        ASSERT_EQ(FreezeBlock(fd, *map, b), FreezeResult::kFrozen);
+        zone1_frozen += b >= ZONE1;
+    }
     xstore::scanlock::Config config;
     config.chunk_bytes = 2 * g.rows_per_zone_block * ROW_LENGTH;   // chunk 0 = zones 0 and 1, chunk 1 = zone 2
     xstore::scanlock::Set(config);
@@ -1830,7 +1838,7 @@ TEST_F(FrozenFileTest, ALazyBodyDecodesAndAdvisesOnlyWhatItAsksFor) {
         return true;
     });
     EXPECT_EQ(got, snapshot.substr(g.rows_per_zone_block * ROW_LENGTH, g.rows_per_zone_block * ROW_LENGTH));
-    EXPECT_EQ(MaterializedBlocksForTests() - decoded, 7u) << "zone 1 holds 7 frozen blocks (8..14), zone 0 was not asked for";
+    EXPECT_EQ(MaterializedBlocksForTests() - decoded, zone1_frozen) << "zone 1 holds the frozen blocks with data, zone 0 was not asked for";
     munmap(mapped, snapshot.size());
 }
 
@@ -1860,7 +1868,7 @@ TEST_F(FrozenFileTest, ARequestWithNoFrozenBlockIsTheMappingEvenInAChunkThatHold
     const Geometry g = Geometry::For(ROW_LENGTH);
     void *mapped = mmap(nullptr, snapshot.size(), PROT_READ, MAP_SHARED, fd, 0);
     ASSERT_NE(mapped, MAP_FAILED);
-    ASSERT_EQ(FreezeBlock(fd, *map, 9), FreezeResult::kFrozen);   // zone 1
+    ASSERT_EQ(FreezeBlock(fd, *map, ZONE1 + 1), FreezeResult::kFrozen);   // zone 1
     xstore::scanlock::Config config;
     config.chunk_bytes = 3 * g.rows_per_zone_block * ROW_LENGTH;   // the whole file is one chunk
     xstore::scanlock::Set(config);
@@ -1919,7 +1927,7 @@ TEST_F(FrozenFileTest, ScanUnderReadLockCopiesNoChunkThatHoldsNoFrozenBlock) {
     xstore::scanlock::Config config;
     config.chunk_bytes = g.rows_per_zone_block * ROW_LENGTH;   // one zone-map block per chunk
     xstore::scanlock::Set(config);
-    ASSERT_EQ(FreezeBlock(fd, *map, 9), FreezeResult::kFrozen);   // zone 1 = chunk 1
+    ASSERT_EQ(FreezeBlock(fd, *map, ZONE1 + 1), FreezeResult::kFrozen);   // zone 1 = chunk 1
     std::vector<bool> copied;
     xstore::scanlock::ScanUnderReadLock(
         path, mapped, 0, rows * ROW_LENGTH, ROW_LENGTH, 0,
@@ -1937,7 +1945,7 @@ TEST_F(FrozenFileTest, ScanUnderReadLockCopiesNoChunkThatHoldsNoFrozenBlock) {
 TEST_F(FrozenFileTest, AScanInsideAScanBodyDoesNotOverwriteTheOuterRows) {
     void *mapped = mmap(nullptr, snapshot.size(), PROT_READ, MAP_SHARED, fd, 0);
     ASSERT_NE(mapped, MAP_FAILED);
-    for (const uint64_t b : {0ull, 1ull, 9ull}) ASSERT_EQ(FreezeBlock(fd, *map, b), FreezeResult::kFrozen);
+    for (const uint64_t b : Blocks{0, 1, ZONE1 + 1}) ASSERT_EQ(FreezeBlock(fd, *map, b), FreezeResult::kFrozen);
     const uint64_t inner_first = Geometry::For(ROW_LENGTH).rows_per_zone_block;   // zone 1
     std::string seen;
     xstore::scanlock::ScanUnderReadLock(
@@ -1966,7 +1974,7 @@ TEST_F(FrozenFileTest, AFreezeThatStartsMidScanIsSeenByTheLaterChunks) {
     ASSERT_FALSE(FreezeRegistry::Any()) << "the scan starts with nothing frozen";
     xstore::scanlock::SetChunkHookForTests([&](uint64_t chunk_number) {
         if (chunk_number == 0) {
-            for (const uint64_t b : {9ull, 10ull, 11ull}) EXPECT_EQ(FreezeBlock(fd, *map, b), FreezeResult::kFrozen);   // blocks of zone 1 = chunk 1
+            for (const uint64_t b : Blocks{ZONE1 + 1, ZONE1 + 2, ZONE1 + 3}) EXPECT_EQ(FreezeBlock(fd, *map, b), FreezeResult::kFrozen);   // blocks of zone 1 = chunk 1
         }
     });
     std::string seen;
@@ -1978,7 +1986,7 @@ TEST_F(FrozenFileTest, AFreezeThatStartsMidScanIsSeenByTheLaterChunks) {
         },
         [] {});
     EXPECT_EQ(seen, snapshot);
-    EXPECT_TRUE(map->IsFrozen(10));
+    EXPECT_TRUE(map->IsFrozen(ZONE1 + 2));
     munmap(mapped, snapshot.size());
 }
 
@@ -2077,6 +2085,9 @@ TEST_F(FrozenFileTest, ADecoderThatCannotAllocateFailsTheReadInsteadOfReadingAbs
 TEST_F(FrozenFileTest, AFailedFileWithAnEmptyPartReadsEachRawBlockOnlyToItsOwnEnd) {
     constexpr uint16_t WIDE = 50000;
     const Geometry g = Geometry::For(WIDE);
+    // 41 rows per zone-map block: parts of 6 rows and an empty part 7 with 8 parts. With 4 parts (parts of 11 rows) no part is empty, and no row length up to
+    // 65535 bytes (at least 32 rows per zone-map block) makes one, so there is no such geometry to test.
+    if (g.RowCount(7) != 0 || Geometry::PARTS != 8) GTEST_SKIP() << "this part count has no empty part";
     ASSERT_EQ(g.RowCount(7), 0u);
     ASSERT_GT(g.FirstRow(7), g.FirstRow(8)) << "the geometry this test is about";
     const std::string wide_path = (fs::current_path() / "DataStore" / "2024.XSTORE").string();
@@ -2189,14 +2200,15 @@ TEST_F(FrozenFileTest, AScanWithChunkingOffReadsARegionLargerThanASliceInOrdered
 // the map would place in block 4 (raw); a wide reader over block 14's bytes counts rows the map places in blocks 6-8 (raw). Both are refused.
 TEST_F(FrozenFileTest, AReaderWithAnotherRowLengthIsRefusedWhereverItsRowsFallInTheMap) {
     const Geometry g = Geometry::For(ROW_LENGTH);
-    ASSERT_EQ(FreezeBlock(fd, *map, 2), FreezeResult::kFrozen);
-    ASSERT_EQ(FreezeBlock(fd, *map, 14), FreezeResult::kFrozen);
+    const uint64_t narrow_block = ZONE1 / 4, wide_block = 2 * ZONE1 - 2;   // 2 and 14 with 8 parts
+    ASSERT_EQ(FreezeBlock(fd, *map, narrow_block), FreezeResult::kFrozen);
+    ASSERT_EQ(FreezeBlock(fd, *map, wide_block), FreezeResult::kFrozen);
     void *mapped = mmap(nullptr, snapshot.size(), PROT_READ, MAP_SHARED, fd, 0);
     ASSERT_NE(mapped, MAP_FAILED);
     const auto body = [](const char *, unsigned long long, unsigned long long) { return true; };
 
     constexpr uint16_t NARROW = ROW_LENGTH / 2;
-    const uint64_t narrow_first = g.FirstRow(2) * 2, narrow_end = narrow_first + g.RowCount(2) * 2;   // block 2's bytes
+    const uint64_t narrow_first = g.FirstRow(narrow_block) * 2, narrow_end = narrow_first + g.RowCount(narrow_block) * 2;   // block 2's bytes
     ASSERT_FALSE(map->AnyFrozenInRows(narrow_first, narrow_end)) << "the case: read as map rows, the range misses every frozen block";
     EXPECT_FALSE(ForEachDataRowFrozen(path, fd, narrow_end, NARROW, [](uint64_t, const char *) {}, narrow_first));
     EXPECT_THROW(xstore::scanlock::ScanUnderReadLock(path, mapped, narrow_first * NARROW, (narrow_end - narrow_first) * NARROW, NARROW, narrow_first,
@@ -2204,7 +2216,7 @@ TEST_F(FrozenFileTest, AReaderWithAnotherRowLengthIsRefusedWhereverItsRowsFallIn
                  std::runtime_error);
 
     constexpr uint16_t WIDE = ROW_LENGTH * 2;
-    const uint64_t wide_first = g.FirstRow(14) / 2, wide_end = wide_first + g.RowCount(14) / 2;   // block 14's bytes (from a whole wide row)
+    const uint64_t wide_first = g.FirstRow(wide_block) / 2, wide_end = wide_first + g.RowCount(wide_block) / 2;   // block 14's bytes (from a whole wide row)
     ASSERT_FALSE(map->AnyFrozenInRows(wide_first, wide_end)) << "the case: read as map rows, the range misses every frozen block";
     EXPECT_FALSE(ForEachDataRowFrozen(path, fd, wide_end, WIDE, [](uint64_t, const char *) {}, wide_first));
     EXPECT_THROW(xstore::scanlock::ScanUnderReadLock(path, mapped, wide_first * WIDE, (wide_end - wide_first) * WIDE, WIDE, wide_first, body, [] {}),
@@ -2478,13 +2490,13 @@ TEST_F(FrozenFileTest, OutOfMemoryDuringJournalRecoveryFailStopsAndKeepsTheRecor
 }
 
 TEST_F(FrozenFileTest, AThawOfSeveralBlocksUsesOneJournalRecordAndOneDataSync) {
-    for (const uint64_t block : {1u, 2u, 9u}) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
+    for (const uint64_t block : Blocks{1, 2, ZONE1 + 1}) ASSERT_EQ(FreezeBlock(fd, *map, block), FreezeResult::kFrozen);
     int records = 0, synced = 0;
     SetStepHookForTests([&](Step step) {
         records += step == Step::kJournalWritten;
         synced += step == Step::kDataSynced;
     });
-    const std::array<uint64_t, 4> blocks{1, 2, 3, 9};   // 3 is raw already: left out of the record
+    const std::array<uint64_t, 4> blocks{1, 2, 3, ZONE1 + 1};   // 3 is raw already: left out of the record
     EXPECT_TRUE(ThawBlocks(fd, *map, blocks));
     EXPECT_EQ(records, 1);
     EXPECT_EQ(synced, 0) << "the data sync is left to the settle";

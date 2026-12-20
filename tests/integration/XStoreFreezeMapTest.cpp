@@ -56,10 +56,14 @@ TEST(FreezeGeometryTest, OnlyWholeAndBigEnoughBlocksAreFreezable) {
     const uint64_t rows = g.rows_per_zone_block * 2;
     EXPECT_TRUE(g.Freezable(0, rows));
     EXPECT_FALSE(g.Freezable(g.BlockCountForRows(rows) - 1, rows - 1)) << "a block that ends past the file";
-    const Geometry tiny = Geometry::For(60000);   // 34 rows per zone block: parts of 5 rows = 300 kB, and part 7 is empty
+    const Geometry tiny = Geometry::For(60000);   // 34 rows per zone block: with 8 parts, parts of 5 rows = 300 kB and part 7 is empty; with 4 parts, 9 + 9 + 9 + 7
+    EXPECT_EQ(tiny.rows_per_zone_block, 34u);
     EXPECT_GE(tiny.ByteLength(0), XStoreTunables::FREEZE_MIN_BLOCK_BYTES);
-    EXPECT_EQ(tiny.RowCount(7), 0u);
-    EXPECT_FALSE(tiny.Freezable(7, 1000));
+    // A part is empty only when the rounded-up part size already covers the zone block: with 8 parts this happens for rows this wide, with 4 parts for no row length (at most 65535 bytes, so at least 32 rows).
+    const uint64_t part_rows = (34 + Geometry::PARTS - 1) / Geometry::PARTS;
+    const bool last_part_empty = part_rows * (Geometry::PARTS - 1) >= 34;
+    EXPECT_EQ(tiny.RowCount(Geometry::PARTS - 1) == 0, last_part_empty);
+    EXPECT_EQ(tiny.Freezable(Geometry::PARTS - 1, 1000), !last_part_empty);
 }
 
 // The .frz layout (XStore_FreezeMap.cpp), rebuilt here so the hostile files below carry a valid CRC and test the bounds, not the checksum.
@@ -444,7 +448,7 @@ TEST_F(FreezeMapFiles, RebuildFromBlocksAcceptsAByteShuffleImage) {
 
 TEST_F(FreezeMapFiles, RebuildTreatsAnImpossibleHeaderAsADamagedFrozenBlock) {
     const Geometry g = Geometry::For(1408);
-    const uint64_t rows = g.rows_per_zone_block * 2;
+    const uint64_t rows = g.rows_per_zone_block * ((10 + Geometry::PARTS - 1) / Geometry::PARTS);   // the cases below use blocks 1 to 9
     const int fd = open(path.c_str(), O_RDWR);
     ASSERT_GE(fd, 0);
     ASSERT_EQ(ftruncate(fd, static_cast<off_t>(rows * 1408)), 0);

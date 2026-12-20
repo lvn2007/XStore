@@ -23,6 +23,8 @@
 using namespace xstore_frozen_test;
 
 namespace {
+// A row past the fixture's data, in a freeze block that holds no row (45000 with 8 parts).
+constexpr uint64_t PAST_DATA = ROW_COUNT + 5000;
 
 class XStoreFrozenWriteTest : public XStoreFrozenFixture {
 protected:
@@ -119,7 +121,7 @@ TEST_F(XStoreFrozenWriteTest, AnInsertIntoABlockThatWasNeverFrozenThawsNothing) 
     FreezeFrozenDb();
     const uint64_t frozen_before = xstore::frozen::TotalFrozenBlocks().load();
     XStore_Proto::UnaryInsert_REP rep;
-    store->UnaryInsert(T0 + 45000, MakeRow({FDouble(1.0)}), "FROZENDB", &rep, XStore_Proto::SYNC);   // a freeze block that holds no row: never frozen
+    store->UnaryInsert(T0 + PAST_DATA, MakeRow({FDouble(1.0)}), "FROZENDB", &rep, XStore_Proto::SYNC);   // a freeze block that holds no row: never frozen
     ASSERT_NE(rep.insertstatus().find("[INFO]"), std::string::npos) << rep.insertstatus();
     EXPECT_EQ(xstore::frozen::TotalFrozenBlocks().load(), frozen_before);
 }
@@ -154,13 +156,13 @@ TEST_F(XStoreFrozenWriteTest, RangeDeleteOverFrozenBlocksEqualsTheRawDatabase) {
     ExpectAllProbesEqual();
 }
 
-// F8: the thaw a write triggers keeps the year sparse. Block 19 (rows 38912-40959) ends in 960 rows that were never written: after the write thaws
+// F8: the thaw a write triggers keeps the year sparse. Block 19 ends in 960 rows that were never written (rows 38912-40959 with 8 parts): after the write thaws
 // it (and the command thaws the rest), FROZENDB takes no more disk than RAWDB, which got the same write.
 TEST_F(XStoreFrozenWriteTest, AYearStaysSparseAfterAWriteThawsABlock) {
     FreezeFrozenDb();
     for (const char *db : DBS) {
         XStore_Proto::UnaryInsert_REP rep;
-        store->UnaryInsert(T0 + 39000, MakeRow({FDouble(-2.0), FUInt64(1), FBytes("sparse")}), db, &rep, XStore_Proto::SYNC);
+        store->UnaryInsert(T0 + 19 * FREEZE_BLOCK_ROWS + 88, MakeRow({FDouble(-2.0), FUInt64(1), FBytes("sparse")}), db, &rep, XStore_Proto::SYNC);
         ASSERT_NE(rep.insertstatus().find("[INFO]"), std::string::npos) << rep.insertstatus();
     }
     (void)store->FreezeDatabase("FROZENDB", 0, /*thaw=*/true, 0);
@@ -327,7 +329,7 @@ TEST_F(XStoreFrozenWriteTest, AFailedThawFailsOneRingRecordAndNotTheRestOfItsBat
     FreezeFrozenDb();
     const uint64_t frozen_before = xstore::frozen::TotalFrozenBlocks().load();
     const uint64_t head_before_one = RingHeads();
-    ASSERT_NE(SyncInsert(45000, 1.0).find("[INFO]"), std::string::npos);
+    ASSERT_NE(SyncInsert(PAST_DATA, 1.0).find("[INFO]"), std::string::npos);
     const uint64_t one_record = RingHeads() - head_before_one;
     ASSERT_GT(one_record, 0u);
 
@@ -344,15 +346,15 @@ TEST_F(XStoreFrozenWriteTest, AFailedThawFailsOneRingRecordAndNotTheRestOfItsBat
     for (int i = 0; i < 5000 && !walring::WriterParkedForTests(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     const bool parked = walring::WriterParkedForTests();
     XStore_Proto::UnaryInsert_REP queued;   // queued behind it: the gather loop takes it into the same batch
-    store->UnaryInsert(T0 + 45001, MakeRow({FDouble(7.0), FUInt64(1), FBytes("batch")}), "FROZENDB", &queued, XStore_Proto::ASYNC);
+    store->UnaryInsert(T0 + (PAST_DATA + 1), MakeRow({FDouble(7.0), FUInt64(1), FBytes("batch")}), "FROZENDB", &queued, XStore_Proto::ASYNC);
     walring::PauseWriterForTests(0);
     caller.join();
     ASSERT_TRUE(parked);
     EXPECT_NE(refused.find("[ERROR]"), std::string::npos) << refused;
     EXPECT_GE(head_at_thaw.load() - head_before, 2 * one_record) << "both records were in the batch whose first apply failed";
-    ASSERT_NE(SyncInsert(45002, 8.0).find("[INFO]"), std::string::npos) << "the writer thread is alive";
-    EXPECT_EQ(FirstColumn(45001), 7.0);
-    EXPECT_EQ(FirstColumn(45002), 8.0);
+    ASSERT_NE(SyncInsert((PAST_DATA + 2), 8.0).find("[INFO]"), std::string::npos) << "the writer thread is alive";
+    EXPECT_EQ(FirstColumn((PAST_DATA + 1)), 7.0);
+    EXPECT_EQ(FirstColumn((PAST_DATA + 2)), 8.0);
     EXPECT_EQ(FirstColumn(5000), 0.0) << "the refused row was not written";
     EXPECT_EQ(xstore::frozen::TotalFrozenBlocks().load(), frozen_before);
     EXPECT_FALSE(xstore::frozen::MapFor(YearFile("FROZENDB"))->failed());
@@ -363,7 +365,7 @@ TEST_F(XStoreFrozenWriteTest, AFailedThawFailsOneRingRecordAndNotTheRestOfItsBat
 TEST_F(XStoreFrozenWriteTest, ARecordPastTheRunCapThawsOnlyTheBlocksItWrites) {
     FreezeFrozenDb();
     const uint64_t frozen_before = xstore::frozen::TotalFrozenBlocks().load();
-    constexpr uint64_t BLOCK_ROWS = 2048;
+    constexpr uint64_t BLOCK_ROWS = FREEZE_BLOCK_ROWS;
     std::vector<uint64_t> rows;
     for (const uint64_t block : {0u, 1u, 2u, 4u, 5u}) {
         for (uint64_t i = 0; i < BLOCK_ROWS; i += 2) rows.push_back(block * BLOCK_ROWS + i);
@@ -395,13 +397,13 @@ TEST_F(XStoreFrozenWriteTest, BatchDeleteThawsOnlyTheBlocksOfItsRowsInsideItsSpa
     for (const char *db : DBS) {
         XStore_Proto::BatchDelete_REQ req;
         req.set_dbname(db);
-        req.add_timestamp(T0 + 2048 + 5);
-        req.add_timestamp(T0 + 3 * 2048 + 5);
+        req.add_timestamp(T0 + FREEZE_BLOCK_ROWS + 5);
+        req.add_timestamp(T0 + 3 * FREEZE_BLOCK_ROWS + 5);
         const XStore_Proto::BatchDelete_REP rep = store->BatchDelete(&req);
         ASSERT_NE(rep.deletestatus().find("[INFO]"), std::string::npos) << rep.deletestatus();
     }
     EXPECT_EQ(xstore::frozen::TotalFrozenBlocks().load(), frozen_before - 2);
-    EXPECT_TRUE(BlockFrozen(2 * 2048));
+    EXPECT_TRUE(BlockFrozen(2 * FREEZE_BLOCK_ROWS));
     ExpectAllProbesEqual();
 }
 
@@ -512,7 +514,7 @@ TEST_F(XStoreFrozenWriteTest, AWriterRunningDuringAFailStopCannotHaveItsRecordRe
         xstore::frozen::SetStepHookForTests([&](xstore::frozen::Step step) {
             if (step != xstore::frozen::Step::kPoisonStored || halfway) return;
             halfway = true;
-            status = SyncInsert(45000, -1.0);   // a block this thaw does not touch
+            status = SyncInsert(PAST_DATA, -1.0);   // a block this thaw does not touch
             EXPECT_FALSE(walring::Checkpointer::Instance().RunCycle());
             EXPECT_EQ(RingCheckpoints(), checkpoints);
         });
@@ -525,7 +527,7 @@ TEST_F(XStoreFrozenWriteTest, AWriterRunningDuringAFailStopCannotHaveItsRecordRe
     }
     CrashAndRestartStore();
     ExpectJournalRedone();
-    EXPECT_EQ(FirstColumn(45000), -1.0) << "applied or replayed, never dropped";
+    EXPECT_EQ(FirstColumn(PAST_DATA), -1.0) << "applied or replayed, never dropped";
 }
 
 TEST_F(XStoreFrozenWriteTest, AFreezeCallNeverChangesMoreThanMaxBlocksAndRepeatsFinishTheDatabase) {
@@ -545,7 +547,7 @@ TEST_F(XStoreFrozenWriteTest, AFreezeCallNeverChangesMoreThanMaxBlocksAndRepeats
 // Records gathered into one writer batch share their thaws: single rows in 18 frozen blocks cost two journal records (16 blocks each), not 18.
 TEST_F(XStoreFrozenWriteTest, TheWriterThawsTheFrozenBlocksOfAGatheredBatchTogether) {
     FreezeFrozenDb();
-    constexpr uint64_t BLOCKS = 18, BLOCK_ROWS = 2048;
+    constexpr uint64_t BLOCKS = 18, BLOCK_ROWS = FREEZE_BLOCK_ROWS;
     static_assert(BLOCKS > XStoreTunables::FREEZE_BATCH_BLOCKS && BLOCKS <= 2 * XStoreTunables::FREEZE_BATCH_BLOCKS);
     for (uint64_t b = 0; b < BLOCKS; ++b) {
         ASSERT_TRUE(BlockFrozen(b * BLOCK_ROWS + 5)) << b;
@@ -566,7 +568,7 @@ TEST_F(XStoreFrozenWriteTest, TheWriterThawsTheFrozenBlocksOfAGatheredBatchToget
     walring::PauseWriterForTests(0);
     caller.join();
     ASSERT_NE(first.find("[INFO]"), std::string::npos) << first;
-    ASSERT_NE(SyncInsert(45000, 1.0).find("[INFO]"), std::string::npos);   // applied after everything queued above
+    ASSERT_NE(SyncInsert(PAST_DATA, 1.0).find("[INFO]"), std::string::npos);   // applied after everything queued above
     xstore::frozen::SetStepHookForTests({});
     EXPECT_EQ(records.load(), 2);
     EXPECT_EQ(xstore::frozen::TotalFrozenBlocks().load(), frozen_before - BLOCKS);

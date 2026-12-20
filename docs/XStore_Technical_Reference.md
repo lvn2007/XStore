@@ -683,7 +683,7 @@ Specs: `docs/superpowers/specs/2026-11-22-cold-block-compression-design.md` (Sta
 
 #### Geometry
 
-- A zone-map block is `max(1, 2 MiB / rowLength)` rows. It is cut into 8 freeze blocks of `ceil(rows / 8)` rows (`FREEZE_PARTS_PER_ZONE_BLOCK`), about 256 KiB each. Block number = `zone_block * 8 + part`. The last part is shorter and, for very wide rows, a part can be empty.
+- A zone-map block is `max(1, 2 MiB / rowLength)` rows. It is cut into 4 freeze blocks of `ceil(rows / 4)` rows (`FREEZE_PARTS_PER_ZONE_BLOCK`; 8 until 2026-12-20), about 512 KiB each. Block number = `zone_block * 4 + part`. The `.frz` header records the part count, so a year frozen with another count rebuilds its map from the blocks at start-up. The last part is shorter and, for very wide rows, a part can be empty.
 - A block is freezable only if it is non-empty, lies wholly inside the file and is at least 16 KiB (`FREEZE_MIN_BLOCK_BYTES`).
 - A block is frozen with one of three methods (see "Methods and the choice") and only if the image saves at least the minimum saving, 20 % by default (`FREEZE_MIN_SAVING_PERCENT`; `image x 100 <= raw x (100 - saving)`; set with `XSTORE_FREEZE_MIN_SAVING`, an integer 5 to 90 in percent, anything else stops the start with a `[CONFIG]` error). An all-zero block is left alone. Both count as "skipped".
 

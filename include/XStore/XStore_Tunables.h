@@ -324,7 +324,8 @@ inline constexpr uint64_t ZONE_MAP_TARGET_BLOCK_BYTES = 2ull * 1024 * 1024;
 
 // Cold-block compression (docs/superpowers/specs/2026-11-22-cold-block-compression-design.md). The part count and the zstd level were kept after the
 // tests/perf/FreezeSizing.cpp measurement (spec, "Settled by Task 0"); FREEZE_MIN_BLOCK_BYTES, the minimum saving and the scan slice are unmeasured defaults.
-inline constexpr uint64_t FREEZE_PARTS_PER_ZONE_BLOCK = 8;     // a zone-map block is cut into this many freeze blocks
+// 4 since 2026-12-20 (was 8): fewer, larger blocks compress better (market set -9 % more) and cold aggregates read fewer images; random batch reads decode twice the rows per block.
+inline constexpr uint64_t FREEZE_PARTS_PER_ZONE_BLOCK = 4;     // a zone-map block is cut into this many freeze blocks
 inline constexpr uint64_t FREEZE_MIN_BLOCK_BYTES = 16 * 1024;  // a smaller block is never frozen: the filesystem's page rounding eats the saving
 inline constexpr int FREEZE_ZSTD_LEVEL = 1;                    // zstd over rows
 inline constexpr int FREEZE_SHUFFLE_ZSTD_LEVEL = 3;            // byte shuffle, and the rest stream of the column method
