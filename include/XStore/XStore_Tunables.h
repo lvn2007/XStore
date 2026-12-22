@@ -378,18 +378,22 @@ inline constexpr uint32_t ZONE_MAP_MAX_TRACKED_COLUMNS = 64;
 // this time from InitDB(), i.e. at ZmqServer worker construction.
 inline constexpr uint32_t MAX_TRACKED_COLUMN_COUNT = 4096;
 
-// How many blocks' stats a ZoneMapFile keeps resident at once, per (db,
-// year) file, purely to avoid a repeat pread() when consecutive updates hit
-// the same block (the common sequential-append case) -- every entry here is
-// always disk-coherent (write-through, see ZoneMapFile::UpdateRow), so this
-// is a pure performance cache, not a durability buffer. 4 blocks * 64
-// tracked columns * 80 bytes/entry (ZoneMapEntry, v3 -- 40 bytes originally,
-// 48 after sum_sq_value for VARIANCE/STDDEV, 80 after first_value/last_value/
-// first_row_index/last_row_index for OHLC) = 20,480 bytes resident
-// per (db, year) file with this default -- negligible on its own; see
-// ZONE_MAP_REGISTRY_CAP below for the bound on how many (db, year) files can
-// be resident at once, which is what actually keeps total memory bounded.
-inline constexpr size_t ZONE_MAP_HOT_CACHE_BLOCKS = 4;
+// Block caches of the two sidecars (.zmap stats blocks, .catidx bloom blocks), per (db, year) file. An insert changes
+// its block in memory and marks it dirty; the block is written when it leaves the cache, at MarkClean / FinishRebuild /
+// before a read of the file that needs it, and when the file object is destroyed. That is safe because the sidecar is
+// marked dirty on disk before its first change and a start that finds it dirty rebuilds it: a crash between an insert and
+// the write loses nothing a rebuild does not give back. A file keeps up to MAX blocks while the process-wide budget below
+// holds, and at least MIN blocks always. Block sizes: a zone-map block is tracked columns * 80 bytes, a catalog-index
+// block tracked columns * 160 bytes (about 10 KB and 20 KB at 128 columns). Sizing, measured on Mystic (2026-12-22, frozen
+// market year, 64 insert threads): unary inserts work in about one block per thread, so 128 blocks already take them from
+// 21k to 49k rows/s; late writes land at random across a year, about 1,000 blocks in the benchmark, and only 2048 blocks
+// keep that working set cached (18.7k rows/s at 128, 32k at 2048, p99 8.5 -> 4 ms).
+inline constexpr size_t SIDECAR_CACHE_MIN_BLOCKS = 4;
+inline constexpr size_t SIDECAR_CACHE_MAX_BLOCKS = 2048;
+// Bytes all sidecar block caches of this process may hold together before every file is cut back to MIN blocks as it is
+// next used: this many bytes, or 1/32 of the host's memory if that is less (32 MB on a 1 GB Pi).
+inline constexpr size_t SIDECAR_CACHE_BUDGET_BYTES = size_t{64} << 20;
+inline constexpr size_t SIDECAR_CACHE_BUDGET_RAM_DIVISOR = 32;
 
 // How many ZoneMapFile instances (one per (db, year) pair ever touched) the
 // registry keeps resident at once (see XStore::GetOrOpenZoneMap). Same
@@ -398,11 +402,11 @@ inline constexpr size_t ZONE_MAP_HOT_CACHE_BLOCKS = 4;
 // for the lifetime of a long-running server across every distinct (db,
 // year) combination it ever sees -- slow, but genuinely unbounded, which
 // directly conflicts with XStore's minimal-memory-footprint goal. Eviction
-// here is trivially safe and cheap (unlike the mmap/fd caches): every
-// ZoneMapFile update is already write-through, so dropping an instance
-// loses nothing -- the next touch just reopens the file and pays one fresh
-// pread() for whatever block it needs. 256 instances * ~12KB each (default
-// ZONE_MAP_HOT_CACHE_BLOCKS) = ~3MB worst-case resident for this cache --
+// here is safe and cheap (unlike the mmap/fd caches): the destructor writes
+// the blocks still dirty, so dropping an instance loses nothing -- the next
+// touch just reopens the file and pays one fresh pread() for whatever block
+// it needs. 256 instances * ~12KB each (SIDECAR_CACHE_MIN_BLOCKS) = ~3MB
+// resident for this cache at its floor, bounded above by SIDECAR_CACHE_BUDGET_BYTES --
 // re-sweep alongside the Task 8 benchmark gate before trusting this default,
 // same rule as every other capacity constant in this file.
 inline constexpr size_t ZONE_MAP_REGISTRY_CAP = 256;
@@ -462,9 +466,6 @@ inline constexpr uint32_t CATIDX_MAX_TRACKED_COLUMNS = ZONE_MAP_MAX_TRACKED_COLU
 // Max resident CatIdxFile instances across all (db,year) pairs -- same
 // bound/reasoning as ZONE_MAP_REGISTRY_CAP.
 inline constexpr size_t   CATIDX_REGISTRY_CAP = 256;
-
-// Per-(db,year) bloom-block LRU cache size -- same reasoning as ZONE_MAP_HOT_CACHE_BLOCKS.
-inline constexpr size_t   CATIDX_HOT_CACHE_BLOCKS = 4;
 
 // Startup index rebuild (XStore::RebuildYearIndexes): a year file is scanned
 // once, in chunks of whole zone-map blocks of about this many bytes (at least

@@ -11,7 +11,12 @@
 // frozen image spans several pages, the rest v*1000+column so that the block still compresses well past the minimum.
 // verify requires of each row the newest version ACKed at or before the cut ("stale" below it, "missing" if absent),
 // and of every row present a version that was sent for it, with all columns matching ("bad" otherwise).
+// It then asks the server MIN, MAX and SUM of columns 0..2 over the whole year and 16 seeded sub-ranges, and FindByValue
+// for sampled values of columns 0, 1 and 2, and compares each answer with the same computed from the rows just read
+// ("sidecar" below): a stale zone map or bloom index left by a crash and trusted at the restart fails there, which a
+// check of the rows alone cannot see. Every value is a whole number below 2^53, so the sums are exact.
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -235,6 +240,86 @@ bool ReadLog(const std::string &path, Log &log) {
     return log.rows > 0;
 }
 
+constexpr int CHECKED_COLUMNS = 3;
+using Cells = std::array<double, CHECKED_COLUMNS>;
+
+// MIN/MAX/SUM and FindByValue against the rows read: the number of answers that differ (or were not answered).
+unsigned long long CheckSidecars(Server &server, const std::string &db, const std::vector<Cells> &cells, const std::vector<char> &present,
+                                 std::string &first_problem) {
+    unsigned long long wrong = 0, checks = 0;
+    const auto fail = [&](const std::string &what) {
+        if (first_problem.empty()) first_problem = " first sidecar: " + what;
+        ++wrong;
+    };
+    const unsigned long long rows = cells.size();
+    std::mt19937_64 rng(4242);
+    std::vector<std::pair<unsigned long long, unsigned long long>> ranges = {{0, rows - 1}};
+    for (int k = 0; k < 16; ++k) {
+        const unsigned long long a = rng() % rows;
+        ranges.emplace_back(a, a + rng() % (rows - a));
+    }
+    for (const auto &[a, b] : ranges) {
+        for (int column = 0; column < CHECKED_COLUMNS; ++column) {
+            double lo = 0, hi = 0, sum = 0;
+            bool any = false;
+            for (unsigned long long i = a; i <= b; ++i) {
+                if (!present[i]) continue;
+                const double v = cells[i][column];
+                lo = any ? std::min(lo, v) : v;
+                hi = any ? std::max(hi, v) : v;
+                sum += v;
+                any = true;
+            }
+            if (!any) continue;
+            const std::string where = " col " + std::to_string(column) + " rows " + std::to_string(a) + ".." + std::to_string(b);
+            XStore_Proto::Request request;
+            XStore_Proto::Min_REQ *min = request.mutable_min();
+            min->set_dbname(db); min->set_starttime(BASE_TS + a); min->set_endtime(BASE_TS + b); min->set_columnidx(column);
+            XStore_Proto::Min_REP min_reply;
+            ++checks;
+            if (!server.Call(request, min_reply) || min_reply.opresult().doubledata() != lo) {
+                fail("MIN" + where + " server " + std::to_string(min_reply.opresult().doubledata()) + " scan " + std::to_string(lo) + " " + min_reply.opstatus());
+            }
+            XStore_Proto::Request max_request;
+            XStore_Proto::Max_REQ *max = max_request.mutable_max();
+            max->set_dbname(db); max->set_starttime(BASE_TS + a); max->set_endtime(BASE_TS + b); max->set_columnidx(column);
+            XStore_Proto::Max_REP max_reply;
+            ++checks;
+            if (!server.Call(max_request, max_reply) || max_reply.opresult().doubledata() != hi) {
+                fail("MAX" + where + " server " + std::to_string(max_reply.opresult().doubledata()) + " scan " + std::to_string(hi) + " " + max_reply.opstatus());
+            }
+            XStore_Proto::Request sum_request;
+            XStore_Proto::Sum_REQ *total = sum_request.mutable_sum();
+            total->set_dbname(db); total->set_starttime(BASE_TS + a); total->set_endtime(BASE_TS + b); total->set_columnidx(column);
+            XStore_Proto::Sum_REP sum_reply;
+            ++checks;
+            if (!server.Call(sum_request, sum_reply) || sum_reply.opresult() != sum) {
+                fail("SUM" + where + " server " + std::to_string(sum_reply.opresult()) + " scan " + std::to_string(sum) + " " + sum_reply.opstatus());
+            }
+        }
+    }
+    for (int k = 0; k < 24; ++k) {
+        const int column = k % CHECKED_COLUMNS;
+        unsigned long long row = rng() % rows;
+        while (!present[row]) row = (row + 1) % rows;
+        const double value = cells[row][column];
+        unsigned long long expected = 0;
+        for (unsigned long long i = 0; i < rows; ++i) expected += present[i] && cells[i][column] == value;
+        XStore_Proto::Request request;
+        XStore_Proto::FindByValue_REQ *find = request.mutable_findbyvalue();
+        find->set_dbname(db); find->set_starttime(BASE_TS); find->set_endtime(BASE_TS + rows - 1); find->set_columnidx(column);
+        find->mutable_value()->set_doubledata(value);
+        XStore_Proto::FindByValue_REP reply;
+        ++checks;
+        if (!server.Call(request, reply) || static_cast<unsigned long long>(reply.queryresponse_size()) != expected) {
+            fail("FindByValue col " + std::to_string(column) + " = " + std::to_string(value) + " server " + std::to_string(reply.queryresponse_size()) +
+                 " scan " + std::to_string(expected));
+        }
+    }
+    std::printf("SIDECAR checks=%llu wrong=%llu\n", checks, wrong);
+    return wrong;
+}
+
 int Verify(Server &server, const std::string &db, const std::string &path, long long cut_ms) {
     Log log;
     if (!ReadLog(path, log)) {
@@ -251,6 +336,8 @@ int Verify(Server &server, const std::string &db, const std::string &path, long 
         }
     }
     unsigned long long missing = 0, stale = 0, bad = 0, unanswered = 0;
+    std::vector<Cells> cells(log.rows);
+    std::vector<char> present(log.rows, 0);
     std::string first_problem;
     const auto problem = [&](unsigned long long &count, unsigned long long row, const std::string &what) {
         if (first_problem.empty()) first_problem = " first: row " + std::to_string(row) + " " + what;
@@ -283,6 +370,8 @@ int Verify(Server &server, const std::string &db, const std::string &path, long 
                 problem(bad, i, "has " + std::to_string(data->fielddata_size()) + " columns");
                 continue;
             }
+            for (int c = 0; c < CHECKED_COLUMNS; ++c) cells[i][c] = data->fielddata(c).doubledata();
+            present[i] = 1;
             const unsigned long long version = static_cast<unsigned long long>(data->fielddata(1).doubledata());
             bool matches = sent[i].count(version) != 0;
             for (int c = 0; matches && c < COLUMNS; ++c) matches = data->fielddata(c).doubledata() == Cell(i, version, c);
@@ -293,8 +382,10 @@ int Verify(Server &server, const std::string &db, const std::string &path, long 
             }
         }
     }
-    std::printf("VERIFY rows=%llu missing=%llu stale=%llu bad=%llu unanswered=%llu%s\n", log.rows, missing, stale, bad, unanswered, first_problem.c_str());
-    return missing + stale + bad + unanswered == 0 ? 0 : 1;
+    const unsigned long long sidecar_wrong = unanswered == 0 ? CheckSidecars(server, db, cells, present, first_problem) : 0;
+    std::printf("VERIFY rows=%llu missing=%llu stale=%llu bad=%llu unanswered=%llu sidecar_wrong=%llu%s\n", log.rows, missing, stale, bad, unanswered,
+                sidecar_wrong, first_problem.c_str());
+    return missing + stale + bad + unanswered + sidecar_wrong == 0 ? 0 : 1;
 }
 
 }  // namespace

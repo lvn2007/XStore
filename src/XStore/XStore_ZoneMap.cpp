@@ -148,18 +148,55 @@ ZoneMapFile::CachedBlock &ZoneMapFile::EnsureBlockLoaded(uint64_t block_index) {
 
     lru_order_.push_back(block_index);
     CachedBlock &ref = cache_.emplace(block_index, std::move(block)).first->second;
+    cached_bytes_ += block_bytes;
+    xstore::SidecarCacheAdd(block_bytes);
     EvictIfOverCapacity(); // never evicts block_index: it is the newest in lru_order_
     return ref;
 }
 
 void ZoneMapFile::EvictIfOverCapacity() {
-    // Pure memory-bound eviction -- nothing to flush, every cached copy is
-    // already disk-coherent by the time UpdateRow returns.
-    while (cache_.size() > XStoreTunables::ZONE_MAP_HOT_CACHE_BLOCKS) {
-        uint64_t victim = lru_order_.front();
+    while (xstore::SidecarCacheOver(cache_.size())) {
+        const uint64_t victim = lru_order_.front();
+        const auto it = cache_.find(victim);
+        // A block that cannot be written stays cached and dirty (its stats exist nowhere else); the next eviction
+        // attempt, MarkClean, FinishRebuild and the destructor retry it.
+        if (it->second.dirty && !WriteBlock(victim, it->second)) return;
+        const size_t bytes = it->second.entries.size() * sizeof(ZoneMapEntry);
         lru_order_.erase(lru_order_.begin());
-        cache_.erase(victim);
+        cache_.erase(it);
+        cached_bytes_ -= bytes;
+        xstore::SidecarCacheSub(bytes);
     }
+}
+
+void ZoneMapFile::DropCache() {
+    cache_.clear();
+    lru_order_.clear();
+    xstore::SidecarCacheSub(cached_bytes_);
+    cached_bytes_ = 0;
+}
+
+bool ZoneMapFile::FlushAllDirty() {
+    std::vector<uint64_t> blocks;
+    for (const auto &[index, block] : cache_) {
+        if (block.dirty) blocks.push_back(index);
+    }
+    std::sort(blocks.begin(), blocks.end()); // the writes run in file order
+    bool all_written = true;
+    for (uint64_t b : blocks) all_written &= WriteBlock(b, cache_.at(b));
+    return all_written;
+}
+
+bool ZoneMapFile::FlushDirtyForTests() {
+    std::lock_guard lock(mutex_);
+    bool ok = FlushAllDirty();
+    if (old_ != nullptr) ok &= old_->FlushDirtyForTests();
+    return ok;
+}
+
+uint64_t ZoneMapFile::BlockWritesForTests() const {
+    std::lock_guard lock(mutex_);
+    return block_writes_;
 }
 
 void ZoneMapFile::UpdateRow(uint64_t row_index, const std::vector<ZoneMapObservation> &observations, uint32_t pad_to) {
@@ -170,47 +207,48 @@ void ZoneMapFile::UpdateRow(uint64_t row_index, const std::vector<ZoneMapObserva
         if (old_ != nullptr) old_->UpdateRow(row_index, observations, pad_to);
         if (row_index >= frontier_ && fold_.FoldedEnd(row_index) <= row_index) return;
     }
-    UpdateRowLocked(row_index, observations, pad_to);
+    UpdateRowLocked(row_index, observations, pad_to, /*write_through=*/false);
 }
 
 void ZoneMapFile::RebuildFoldRow(uint64_t row_index, const std::vector<ZoneMapObservation> &observations, uint32_t pad_to) {
     std::lock_guard lock(mutex_);
     if (frontier_ == kNoRebuild || row_index < frontier_) return; // not rebuilding, or already folded
-    UpdateRowLocked(row_index, observations, pad_to);
+    UpdateRowLocked(row_index, observations, pad_to, /*write_through=*/true); // the builder is told of a failed write
 }
 
-void ZoneMapFile::UpdateRowLocked(uint64_t row_index, const std::vector<ZoneMapObservation> &observations, uint32_t pad_to) {
-    EnsureDirtyOnDisk(); // covers the block pwrite below
+void ZoneMapFile::UpdateRowLocked(uint64_t row_index, const std::vector<ZoneMapObservation> &observations, uint32_t pad_to, bool write_through) {
+    EnsureDirtyOnDisk(); // covers the block pwrite, now or at the flush
     uint64_t block_index = BlockIndexForRow(row_index, header_.rows_per_block);
     CachedBlock &block = EnsureBlockLoaded(block_index);
     TouchLru(block_index);
     const ZoneMapObservation *obs = observations.data();
     FoldRowIntoBlock(block, row_index, observations.size(), pad_to, [obs](size_t i) { return obs[i]; });
-    // Write-through: durable before this call returns, no dirty state left
-    // behind for a crash to lose. See the Task 2 design note for why.
-    // UpdateRow's signature is fire-and-forget (no failure-reaction path), so
-    // a failed write is logged inside WriteBlock and otherwise ignored here.
-    static_cast<void>(WriteBlock(block_index, block));
+    // Write-behind: the block is ahead of the file until it leaves the cache, MarkClean, FinishRebuild or the destructor
+    // writes it. The index is dirty on disk (EnsureDirtyOnDisk above), so a crash before that is rebuilt at the next
+    // start. UpdateRow's signature is fire-and-forget (no failure-reaction path): a failed write is logged inside
+    // WriteBlock and the block stays dirty and cached, to be retried.
+    block.dirty = true;
+    if (write_through) static_cast<void>(WriteBlock(block_index, block));
 }
 
 void ZoneMapFile::UpdateRows(const ZoneMapFoldView &view) {
     std::lock_guard lock(mutex_);
     if (frontier_ != kNoRebuild) [[unlikely]] { // same rules as UpdateRow, row by row
         if (old_ != nullptr) old_->UpdateRows(view);
-        static_cast<void>(FoldBatchLocked(view, [this](uint64_t row) { return row < frontier_ || fold_.FoldedEnd(row) > row; }));
+        static_cast<void>(FoldBatchLocked(view, [this](uint64_t row) { return row < frontier_ || fold_.FoldedEnd(row) > row; }, false));
         return;
     }
-    static_cast<void>(FoldBatchLocked(view, [](uint64_t) { return true; })); // a failed write is logged in WriteBlock
+    static_cast<void>(FoldBatchLocked(view, [](uint64_t) { return true; }, false)); // written later, see UpdateRowLocked
 }
 
 bool ZoneMapFile::RebuildFoldRows(const ZoneMapFoldBatch &batch) {
     std::lock_guard lock(mutex_);
     if (frontier_ == kNoRebuild) return true;
-    return FoldBatchLocked(batch.View(), [this](uint64_t row) { return row >= frontier_; }); // below F: already folded
+    return FoldBatchLocked(batch.View(), [this](uint64_t row) { return row >= frontier_; }, true); // below F: already folded
 }
 
 template <class Keep>
-bool ZoneMapFile::FoldBatchLocked(const ZoneMapFoldView &view, Keep keep) {
+bool ZoneMapFile::FoldBatchLocked(const ZoneMapFoldView &view, Keep keep, bool write_through) {
     bool all_written = true;
     CachedBlock *block = nullptr;
     uint64_t block_index = 0;
@@ -220,11 +258,11 @@ bool ZoneMapFile::FoldBatchLocked(const ZoneMapFoldView &view, Keep keep) {
         if (!keep(row_index)) continue;
         const uint64_t b = BlockIndexForRow(row_index, header_.rows_per_block);
         if (block == nullptr || b != block_index) {
-            // Writing the previous block before loading the next keeps every cached block disk-coherent, as the
-            // per-row path does, so a reload (cache eviction, out-of-order rows) reads what was folded.
-            if (block != nullptr) all_written &= WriteBlock(block_index, *block);
+            // A block leaving the cache is written first (EvictIfOverCapacity), so a reload (cache eviction, out-of-order
+            // rows) reads what was folded.
             EnsureDirtyOnDisk();
             block = &EnsureBlockLoaded(b);
+            block->dirty = true;
             TouchLru(b);
             block_index = b;
         }
@@ -239,11 +277,12 @@ bool ZoneMapFile::FoldBatchLocked(const ZoneMapFoldView &view, Keep keep) {
         FoldRowIntoBlock(*block, row_index, count, view.pad_to,
                          [values, numeric](size_t j) { return ZoneMapObservation{static_cast<uint32_t>(j), values[j], numeric[j] != 0}; });
     }
-    if (block != nullptr) all_written &= WriteBlock(block_index, *block);
+    if (write_through) all_written &= FlushAllDirty();
     return all_written;
 }
 
 void ZoneMapFile::TouchLru(uint64_t block_index) {
+    if (lru_order_.back() == block_index) return; // the common case, a stream working in one block, moves nothing
     lru_order_.erase(std::remove(lru_order_.begin(), lru_order_.end(), block_index), lru_order_.end());
     lru_order_.push_back(block_index);
 }
@@ -294,16 +333,19 @@ __attribute__((noinline)) void ZoneMapFile::FoldRowIntoBlock(CachedBlock &block,
     }
 }
 
-bool ZoneMapFile::WriteBlock(uint64_t block_index, const CachedBlock &block) {
+bool ZoneMapFile::WriteBlock(uint64_t block_index, CachedBlock &block) {
     const std::vector<ZoneMapEntry> &entries = block.entries;
     ssize_t written = pwrite(fd_, entries.data(), entries.size() * sizeof(ZoneMapEntry), BlockFileOffset(block_index));
-    if (written == static_cast<ssize_t>(entries.size() * sizeof(ZoneMapEntry))) return true;
+    if (written == static_cast<ssize_t>(entries.size() * sizeof(ZoneMapEntry))) {
+        block.dirty = false;
+        ++block_writes_;
+        return true;
+    }
     // Short/failed write -- the in-memory cache_ entry is now AHEAD of
-    // what's actually durable on disk for this block, which is exactly the
-    // false-negative-pruning risk the write-through design exists to prevent
-    // (see the Task 2 design note): a crash right after this would leave a
-    // corrupted/incomplete on-disk baseline that a later reopen would treat
-    // as trustworthy. Logged, matching how XStore_Wal.cpp treats an
+    // what's actually on disk for this block (it stays dirty, and the callers
+    // keep it cached and do not call the index clean): a later reopen of a
+    // file that was called clean must never read a stale baseline as
+    // trustworthy. Logged, matching how XStore_Wal.cpp treats an
     // equivalent short/failed durability write it can't propagate
     // synchronously; RebuildFoldRows reports it to the builder.
     spdlog::error("[ZONE MAP] - Short/failed write to block {}", block_index);
@@ -383,15 +425,19 @@ void ZoneMapFile::MarkInexactLocked(uint64_t first_row, uint64_t last_row) {
 void ZoneMapFile::MarkInexactRunLocked(uint64_t first_row, uint64_t last_row) {
     const uint64_t rpb = header_.rows_per_block;
     const size_t block_bytes = header_.tracked_column_count * sizeof(ZoneMapEntry);
-    // Blocks past the end of the file were never written, so nothing is folded there: this bounds a huge
-    // range to the blocks that exist.
+    // Blocks past the end of the file that no insert has changed were never written, so nothing is folded there: this
+    // bounds a huge range to the blocks that exist. A block changed but not yet written (write-behind) exists too.
     struct stat st{};
     if (fstat(fd_, &st) != 0) {
         spdlog::error("[ZONE MAP] - fstat failed while marking blocks inexact");
         return;
     }
-    if (st.st_size <= BlockFileOffset(0)) return;
-    const uint64_t blocks_on_disk = static_cast<uint64_t>(st.st_size - BlockFileOffset(0)) / block_bytes;
+    uint64_t blocks_on_disk = 0;
+    if (st.st_size > BlockFileOffset(0)) blocks_on_disk = static_cast<uint64_t>(st.st_size - BlockFileOffset(0)) / block_bytes;
+    for (const auto &[index, cached] : cache_) {
+        if (cached.dirty) blocks_on_disk = std::max(blocks_on_disk, index + 1);
+    }
+    if (blocks_on_disk == 0) return;
     const uint64_t last_block = BlockIndexForRow(last_row, rpb);
     for (uint64_t b = BlockIndexForRow(first_row, rpb); b <= last_block && b < blocks_on_disk; ++b) {
         CachedBlock &block = EnsureBlockLoaded(b);
@@ -403,6 +449,8 @@ void ZoneMapFile::MarkInexactRunLocked(uint64_t first_row, uint64_t last_row) {
         ++mark_writes_;
         if (pwrite(fd_, entries.data(), block_bytes, BlockFileOffset(b)) != static_cast<ssize_t>(block_bytes)) {
             spdlog::error("[ZONE MAP] - Short/failed write marking block {} inexact", b);
+        } else {
+            block.dirty = false; // the write carried the whole block, whatever was still unwritten in it
         }
     }
 }
@@ -449,6 +497,7 @@ bool ZoneMapFile::DeleteRows(uint64_t first_row, uint64_t last_row, const std::f
         std::fill(block.entries.begin(), block.entries.end(), ZoneMapEntry{});
         block.fold_end = 0;
         block.fold_end_known = true;
+        block.dirty = false; // the file range is a hole now (or was never written): zeros on both sides
     }
     return true;
 }
@@ -473,7 +522,7 @@ std::optional<std::vector<ZoneMapEntry>> ZoneMapFile::TryGetBlockStats(uint64_t 
         return old_->TryGetBlockStats(block_index); // the old width: callers check column < size()
     }
     auto cached = cache_.find(block_index);
-    if (cached != cache_.end()) return cached->second.entries; // always disk-coherent, safe to serve directly
+    if (cached != cache_.end()) return cached->second.entries; // the cached copy is the current one (a dirty block is ahead of the file)
 
     off_t offset = BlockFileOffset(block_index);
     struct stat st{};
@@ -542,6 +591,7 @@ void ZoneMapFile::MarkDirty() {
 bool ZoneMapFile::MarkClean() {
     std::lock_guard lock(mutex_);
     if (frontier_ != kNoRebuild) return false; // half-built: must stay dirty
+    if (!FlushAllDirty()) return false;        // a block still only in memory: the index is not complete on disk
     if (fdatasync(fd_) != 0) return false;
     if (!dirty_on_disk_ && header_.dirty == 0) return true; // dirty=1 may be on disk unsynced (new file, failed mark)
     header_.dirty = 0;
@@ -568,8 +618,10 @@ void ZoneMapFile::AdoptOpenState(ZoneMapFile &from) noexcept {
     fd_ = from.fd_;
     header_ = from.header_;
     dirty_on_disk_ = from.dirty_on_disk_;
-    cache_ = std::move(from.cache_);
+    cache_ = std::move(from.cache_);        // its dirty blocks go with the file they belong to
     lru_order_ = std::move(from.lru_order_);
+    cached_bytes_ = from.cached_bytes_;     // the process-wide count is unchanged: the bytes only changed owner
+    from.cached_bytes_ = 0;
     // path_ stays empty: the name now belongs to the new file (the old one is unlinked and never begins a rebuild).
 }
 
@@ -601,8 +653,7 @@ bool ZoneMapFile::BeginKeepOldLocked(uint32_t new_tracked_column_count) {
     header_.dirty = 1;
     dirty_on_disk_ = true;
     ++dirty_mark_writes_;
-    cache_.clear();
-    lru_order_.clear();
+    DropCache(); // keep-old: the blocks went to old_ (AdoptOpenState); in place: the file was just truncated
     frontier_ = 0;
     fold_.Reset(0, 0);
     old_width_.store(old_->header_.tracked_column_count, std::memory_order_release);
@@ -636,8 +687,7 @@ bool ZoneMapFile::BeginRebuildLocked(uint32_t new_tracked_column_count) {
         // through EnsureDirtyOnDisk, and FinishRebuild refuses to end the rebuild until it is durable.
         spdlog::error("[ZONE MAP] - Failed to write the fresh header of a rebuild");
     }
-    cache_.clear();
-    lru_order_.clear();
+    DropCache(); // keep-old: the blocks went to old_ (AdoptOpenState); in place: the file was just truncated
     frontier_ = 0;
     fold_.Reset(0, 0);
     rebuilding_.store(true, std::memory_order_release);
@@ -677,9 +727,17 @@ bool ZoneMapFile::FinishRebuild() {
         spdlog::error("[ZONE MAP] - The rebuilt index has no durable header yet; it stays in rebuild");
         return false;
     }
+    if (!FlushAllDirty()) {
+        spdlog::error("[ZONE MAP] - The rebuilt index has blocks that could not be written yet; it stays in rebuild");
+        return false;
+    }
     frontier_ = kNoRebuild;
     fold_.Reset(0, 0);
     old_width_.store(0, std::memory_order_release);
+    if (old_ != nullptr) { // unlinked: nothing to write its unwritten blocks to
+        std::lock_guard lock_old(old_->mutex_);
+        old_->DropCache();
+    }
     old_.reset(); // closes the old (unlinked) file
     rebuilding_.store(false, std::memory_order_release);
     return true;
@@ -691,5 +749,12 @@ uint64_t ZoneMapFile::DirtyMarkWritesForTests() const {
 }
 
 ZoneMapFile::~ZoneMapFile() {
-    if (fd_ >= 0) close(fd_);
+    if (fd_ >= 0) {
+        try {
+            if (!FlushAllDirty()) spdlog::error("[ZONE MAP] - Closing with stats blocks that could not be written; the next start rebuilds");
+        } catch (...) { // a destructor must not throw; the dirty flag is on disk, so a start rebuilds the index
+        }
+        close(fd_);
+    }
+    xstore::SidecarCacheSub(cached_bytes_);
 }

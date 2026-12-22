@@ -33,7 +33,9 @@ Power cuts during cold-block compression. The client (`tests/perf/XStoreZmqFreez
 loads versioned rows, then loops: freeze all, SYNC rewrites into frozen blocks, thaw, SYNC rewrites into the thawed blocks, pause.
 `freeze_run.py <out> <server variant> <run seconds> <cuts per kind>` cuts the log at disk flushes inside the freeze, write and thaw
 calls and at moments in the pauses; each cut gives states B, C0, C1, A. After fsck, mount and restart, every row must hold a version
-at least as new as the last one acked 100 ms before the cut, and the server must log no error. The summary also counts the
+at least as new as the last one acked 100 ms before the cut, the server must log no error, and (since 2026-12-22) the zone-map and catalog-index
+answers must match the rows just read: MIN/MAX/SUM of columns 0..2 over the year and 16 seeded sub-ranges, and FindByValue for 24 sampled values
+(`SIDECAR checks=.. wrong=..` in the verify output; a stale sidecar trusted after the restart fails there, a check of the rows alone cannot see it). The summary also counts the
 "Redid an interrupted freeze/thaw" lines (zero means no cut landed inside an operation) and runs the negative control.
 A fifth kind, `removal`, cuts the first flushes of the write that follows a freeze: its first thaw removes `<year>.frz`, which must be
 durably gone before the journal is cleared (a build that removes it afterwards must fail).

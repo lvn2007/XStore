@@ -433,7 +433,7 @@ ZoneMapFile& XStore::GetOrOpenZoneMapLocked(std::string_view db_base_path, unsig
             }
             break;
         }
-        zone_map_registry_.erase(*victim); // ~ZoneMapFile() closes the fd -- no flush needed, already durable
+        zone_map_registry_.erase(*victim); // ~ZoneMapFile() writes the blocks still dirty, then closes the fd
         zone_map_registry_lru_.erase(victim);
     }
     if (zone_map_registry_.size() < XStoreTunables::ZONE_MAP_REGISTRY_CAP) zone_map_over_cap_warned = false;

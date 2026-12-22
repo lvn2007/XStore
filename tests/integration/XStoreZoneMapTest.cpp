@@ -3557,6 +3557,9 @@ protected:
 
     void ExpectSameFiles(const std::string &step) {
         SCOPED_TRACE(step);
+        // Blocks are written behind the folds: write them (and the old index's) before the bytes are compared.
+        for (ZoneMapFile *file : {&za, &zb}) ASSERT_TRUE(file->FlushDirtyForTests());
+        for (CatIdxFile *file : {&ca, &cb}) ASSERT_TRUE(file->FlushDirtyForTests());
         for (const char *ext : {".zmap", ".catidx", ".zmap.keep", ".catidx.keep"}) {
             const std::string a = Path(std::string("a") + ext);
             if (!fs::exists(a)) continue;
@@ -3697,6 +3700,7 @@ protected:
 
     void ExpectSameFiles(const std::string &step) {
         SCOPED_TRACE(step);
+        for (ZoneMapFile *file : Files()) ASSERT_TRUE(file->FlushDirtyForTests()); // blocks are written behind the folds
         for (const char *ext : {".zmap", ".zmap.keep"}) {
             if (!fs::exists(Path(std::string("a") + ext))) continue; // no keep-old rebuild yet
             const std::string want = ZoneMapBytesNanCanonical(Path(std::string("a") + ext));
@@ -3738,6 +3742,8 @@ TEST_F(ZoneMapFoldViewTest, CompactViewWritesIdenticalBytesToTheDenseView) {
         compact.numeric_base = begin;
         batched.UpdateRows(ZoneMapFoldView{row_index.data(), obs_end.data(), row_index.size(), dense.data(), pad_to});
         viewed.UpdateRows(compact);
+        ASSERT_TRUE(batched.FlushDirtyForTests());
+        ASSERT_TRUE(viewed.FlushDirtyForTests());
         EXPECT_TRUE(ZoneMapBytesNanCanonical(Path("b.zmap")) == ZoneMapBytesNanCanonical(Path("c.zmap"))) << "compact view differs from the dense view";
         EXPECT_GT(WholeFile(Path("b.zmap")).size(), sizeof(ZoneMapFileHeader) + kWidth * sizeof(ZoneMapEntry));
     }
@@ -3763,6 +3769,7 @@ TEST_F(ZoneMapFoldViewTest, ViewBatchAndUpdateRowWriteIdenticalBytesWithAndWitho
     for (const char *name : {"a.zmap", "b.zmap", "c.zmap"}) {
         ASSERT_EQ(link(Path(name).c_str(), Path(std::string(name) + ".keep").c_str()), 0);
     }
+    for (ZoneMapFile *file : Files()) ASSERT_TRUE(file->FlushDirtyForTests());
     const std::string old_before = WholeFile(Path("a.zmap.keep"));
     for (ZoneMapFile *z : Files()) {
         ASSERT_EQ(z->BeginLiveRebuild(kNewWidth), BeginRebuildResult::kStarted);
@@ -3793,6 +3800,7 @@ TEST_F(ZoneMapFoldViewTest, ViewBatchAndUpdateRowWriteIdenticalBytesWithAndWitho
     Write(rows, 0);
     builder_fold(200, 2 * kRpb);       // group 0 done: F jumps to 2 * kRpb
     WriteRange(2 * kRpb - 10, 2 * kRpb + 60, kWidth);
+    for (ZoneMapFile *file : Files()) ASSERT_TRUE(file->FlushDirtyForTests());
     ASSERT_FALSE(WholeFile(Path("a.zmap.keep")) == old_before) << "test too weak: the old index got no forwarded row";
     ExpectSameFiles("keep-old rebuild running");
 
@@ -3889,6 +3897,7 @@ TEST(ZoneMapFileTest, BlockEntryMatchesTheFullBlockReadColumnByColumn) {
     };
 
     expect_same(zmap, 0, 4);   // from the write cache
+    ASSERT_TRUE(zmap.FlushDirtyForTests()); // blocks are written behind the folds
     ZoneMapFile reopened;
     ASSERT_TRUE(reopened.Open(path, 64, 4));
     expect_same(reopened, 0, 4);   // from disk
@@ -4042,3 +4051,214 @@ TEST_F(XStoreZoneMapTest, MinBoundStillScansTheEdgeBlocksOfARange) {
 }
 
 }  // namespace
+
+// Write-behind: an insert only dirties its block in memory; the block reaches the file when it leaves the cache, at
+// MarkClean / FinishRebuild, before a range delete or an inexact mark reads the file, and when the object is destroyed.
+// The dirty flag is on disk before the first change, so a crash in between is rebuilt at the next start.
+namespace {
+
+using xstore_test::ScratchDir;
+
+constexpr uint16_t kWbRowLength = 16384; // -> 128 rows per block
+constexpr uint64_t kWbRpb = 128;
+constexpr uint32_t kWbColumns = 4;
+
+struct ZoneMapBudgetGuard {
+    ~ZoneMapBudgetGuard() { SetSidecarCacheBudgetForTests(xstore::SidecarCacheDefaultBudget()); }
+};
+
+TEST(ZoneMapWriteBehindTest, ManyRowsOfOneBlockAreWrittenOnceNotPerRow) {
+    ScratchDir scratch("zmap_wb_once");
+    const std::string path = (scratch.test_root / "2024.zmap").string();
+    ZoneMapFile zmap;
+    ASSERT_TRUE(zmap.Open(path, kWbRowLength, kWbColumns));
+    for (uint64_t r = 0; r < 100; ++r) zmap.UpdateRow(r, {{0, static_cast<double>(r), true}}, kWbColumns);
+    EXPECT_EQ(zmap.BlockWritesForTests(), 0u) << "100 rows of one block must not write the block 100 times";
+    auto live = zmap.TryGetBlockStats(0);
+    ASSERT_TRUE(live.has_value());
+    EXPECT_EQ((*live)[0].valid_count, 100u);
+    ASSERT_TRUE(zmap.MarkClean());
+    EXPECT_EQ(zmap.BlockWritesForTests(), 1u);
+
+    ZoneMapFile reopened;
+    ASSERT_TRUE(reopened.Open(path, kWbRowLength, kWbColumns));
+    auto stats = reopened.TryGetBlockStats(0);
+    ASSERT_TRUE(stats.has_value());
+    EXPECT_EQ((*stats)[0].valid_count, 100u);
+    EXPECT_DOUBLE_EQ((*stats)[0].max_value, 99.0);
+}
+
+TEST(ZoneMapWriteBehindTest, BlocksPushedOutOfTheCacheAreStillAnsweredAndSurviveDestruction) {
+    ScratchDir scratch("zmap_wb_evict");
+    const std::string path = (scratch.test_root / "2024.zmap").string();
+    const uint64_t blocks = XStoreTunables::SIDECAR_CACHE_MAX_BLOCKS * 2 + 7;
+    {
+        ZoneMapFile zmap;
+        ASSERT_TRUE(zmap.Open(path, kWbRowLength, kWbColumns));
+        for (uint64_t b = 0; b < blocks; ++b) zmap.UpdateRow(b * kWbRpb + 5, {{0, static_cast<double>(b), true}}, kWbColumns);
+        EXPECT_GT(zmap.BlockWritesForTests(), 0u);
+        EXPECT_LE(zmap.BlockWritesForTests(), blocks - XStoreTunables::SIDECAR_CACHE_MIN_BLOCKS);
+        for (uint64_t b = 0; b < blocks; ++b) {
+            auto stats = zmap.TryGetBlockStats(b);
+            ASSERT_TRUE(stats.has_value());
+            EXPECT_DOUBLE_EQ((*stats)[0].min_value, static_cast<double>(b)) << b;
+        }
+        // No MarkClean: the destructor writes what is still dirty.
+    }
+    ZoneMapFile reopened;
+    ASSERT_TRUE(reopened.Open(path, kWbRowLength, kWbColumns));
+    for (uint64_t b = 0; b < blocks; ++b) {
+        auto stats = reopened.TryGetBlockStats(b);
+        ASSERT_TRUE(stats.has_value());
+        EXPECT_EQ((*stats)[0].valid_count, 1u) << b;
+        EXPECT_DOUBLE_EQ((*stats)[0].min_value, static_cast<double>(b)) << b;
+    }
+}
+
+TEST(ZoneMapWriteBehindTest, ABlockNotYetWrittenCanStillBeMarkedInexact) {
+    // MarkInexact bounds its walk by the blocks that exist in the file: a block only in memory must not be skipped.
+    ScratchDir scratch("zmap_wb_inexact");
+    const std::string path = (scratch.test_root / "2024.zmap").string();
+    {
+        ZoneMapFile zmap;
+        ASSERT_TRUE(zmap.Open(path, kWbRowLength, kWbColumns));
+        zmap.UpdateRow(2 * kWbRpb + 1, {{0, 7.0, true}}, kWbColumns); // block 2, the only block, dirty in memory
+        zmap.MarkInexact(2 * kWbRpb, 2 * kWbRpb + 10);
+        EXPECT_TRUE(zmap.BlockInexact(2));
+    }
+    ZoneMapFile reopened;
+    ASSERT_TRUE(reopened.Open(path, kWbRowLength, kWbColumns));
+    EXPECT_TRUE(reopened.BlockInexact(2)) << "the mark must be on disk, not only in the object that was destroyed";
+}
+
+TEST(ZoneMapWriteBehindTest, ARangeDeleteResetsBlocksThatWereOnlyInMemory) {
+    ScratchDir scratch("zmap_wb_delete");
+    const std::string path = (scratch.test_root / "2024.zmap").string();
+    {
+        ZoneMapFile zmap;
+        ASSERT_TRUE(zmap.Open(path, kWbRowLength, kWbColumns));
+        for (uint64_t b = 0; b < 4; ++b) zmap.UpdateRow(b * kWbRpb, {{0, 1.0 + static_cast<double>(b), true}}, kWbColumns);
+        ASSERT_TRUE(zmap.DeleteRows(kWbRpb, 3 * kWbRpb - 1, [] { return true; })); // blocks 1 and 2 whole
+        auto b1 = zmap.TryGetBlockStats(1);
+        ASSERT_TRUE(b1.has_value());
+        EXPECT_EQ((*b1)[0].valid_count, 0u);
+    }
+    ZoneMapFile reopened;
+    ASSERT_TRUE(reopened.Open(path, kWbRowLength, kWbColumns));
+    for (uint64_t b = 0; b < 4; ++b) {
+        auto stats = reopened.TryGetBlockStats(b);
+        ASSERT_TRUE(stats.has_value());
+        EXPECT_EQ((*stats)[0].valid_count, (b == 1 || b == 2) ? 0u : 1u) << b;
+    }
+}
+
+TEST(ZoneMapWriteBehindTest, AnExhaustedBudgetShrinksTheCacheToItsFloor) {
+    ZoneMapBudgetGuard restore;
+    ScratchDir scratch("zmap_wb_budget");
+    ZoneMapFile zmap;
+    ASSERT_TRUE(zmap.Open((scratch.test_root / "2024.zmap").string(), kWbRowLength, kWbColumns));
+    SetSidecarCacheBudgetForTests(0);
+    const uint64_t blocks = 30;
+    for (uint64_t b = 0; b < blocks; ++b) zmap.UpdateRow(b * kWbRpb, {{0, static_cast<double>(b), true}}, kWbColumns);
+    EXPECT_GE(zmap.BlockWritesForTests(), blocks - XStoreTunables::SIDECAR_CACHE_MIN_BLOCKS);
+    for (uint64_t b = 0; b < blocks; ++b) {
+        auto stats = zmap.TryGetBlockStats(b);
+        ASSERT_TRUE(stats.has_value());
+        EXPECT_EQ((*stats)[0].valid_count, 1u) << b;
+    }
+}
+
+TEST(ZoneMapWriteBehindTest, ABlockThatCannotBeWrittenStaysInMemoryAndIsRetried) {
+    ScratchDir scratch("zmap_wb_failed_flush");
+    const std::string path = (scratch.test_root / "2024.zmap").string();
+    const uint64_t blocks = XStoreTunables::SIDECAR_CACHE_MAX_BLOCKS + 10;
+    ZoneMapFile zmap;
+    ASSERT_TRUE(zmap.Open(path, kWbRowLength, kWbColumns));
+    {
+        xstore_fault::ScopedFdFault fail(xstore_fault::FdOp::kPwrite, path, 0, 1000000, EIO);
+        for (uint64_t b = 0; b < blocks; ++b) zmap.UpdateRow(b * kWbRpb, {{0, static_cast<double>(b), true}}, kWbColumns);
+        for (uint64_t b = 0; b < blocks; ++b) {
+            auto stats = zmap.TryGetBlockStats(b);
+            ASSERT_TRUE(stats.has_value());
+            EXPECT_EQ((*stats)[0].valid_count, 1u) << "block " << b << " lost";
+        }
+        EXPECT_FALSE(zmap.MarkClean()) << "unwritten blocks: the index must stay dirty";
+    }
+    EXPECT_TRUE(zmap.MarkClean()) << "the disk is back: the retry writes them";
+    ZoneMapFile reopened;
+    ASSERT_TRUE(reopened.Open(path, kWbRowLength, kWbColumns));
+    for (uint64_t b = 0; b < blocks; ++b) {
+        auto stats = reopened.TryGetBlockStats(b);
+        ASSERT_TRUE(stats.has_value());
+        EXPECT_EQ((*stats)[0].valid_count, 1u) << b;
+    }
+}
+
+} // namespace
+
+// A process crash with sidecar blocks still only in memory (write-behind): the files on disk are behind the data, so they
+// must be marked dirty, and the next start must rebuild them rather than trust them. The image is the .zmap/.catidx as the
+// disk has them while the process is alive; the rows after the last MarkClean are in the data file but not in the image.
+namespace {
+
+TEST_F(XStoreZoneMapTest, AWriteBehindCrashImageIsDirtyAndTheNextStartRebuildsIt) {
+    XStore store;
+    const std::string name = "ZMWBCRASH";
+    CreateTestDb(store, name, XStore_Proto::SECOND, kWideRowLength);
+    const std::string db = DbPath(name);
+    const uint64_t rpb = RowsPerBlock(kWideRowLength);
+    SeedTwoBlocks(store, name, 2 * rpb);
+    ASSERT_TRUE(walring::Checkpointer::Instance().RunCycle());
+    const std::string zmap_path = db + "/2023.zmap";
+    const std::string catidx_path = db + "/2023.catidx";
+    ZoneMapFile &zmap = XStore::GetOrOpenZoneMap(db, 2023, kWideRowLength);
+    CatIdxFile &catidx = XStore::GetOrOpenCatIdx(db, 2023, kWideRowLength);
+    ASSERT_TRUE(zmap.MarkClean());
+    ASSERT_TRUE(catidx.MarkClean());
+    ASSERT_EQ(ReadZmapHeader(zmap_path).dirty, 0u);
+
+    // Three rows of a third block, acknowledged: folded into the cached blocks, not written to the files.
+    const uint64_t first_block = BlockIndexForRow(kOverwriteBase - kYear2023StartEpoch, rpb);
+    for (uint64_t k = 0; k < 3; ++k) {
+        XStore_Proto::UnaryInsert_REP rep;
+        store.UnaryInsert(kOverwriteBase + 2 * rpb + k, NumericRow(500.0 + static_cast<double>(k)), name, &rep, XStore_Proto::SYNC);
+        ASSERT_NE(rep.insertstatus().find("[INFO]"), std::string::npos) << rep.insertstatus();
+    }
+    xstore::Indexer::Instance().WaitIdle(std::chrono::seconds(30));
+    auto live = zmap.TryGetBlockStats(first_block + 2);
+    ASSERT_TRUE(live.has_value());
+    ASSERT_EQ((*live)[0].valid_count, 3u) << "the cached block must hold the rows at once";
+
+    const fs::path images = scratch->test_root / "wb_images";
+    fs::create_directories(images);
+    SparseCopy(zmap_path, (images / "2023.zmap").string());
+    SparseCopy(catidx_path, (images / "2023.catidx").string());
+    EXPECT_EQ(ReadZmapHeader((images / "2023.zmap").string()).dirty, 1u) << "unwritten blocks behind a header that says clean";
+    {
+        CatIdxFileHeader ch{};
+        int fd = open((images / "2023.catidx").c_str(), O_RDONLY);
+        ASSERT_GE(fd, 0);
+        ASSERT_EQ(pread(fd, &ch, sizeof(ch), 0), static_cast<ssize_t>(sizeof(ch)));
+        close(fd);
+        EXPECT_EQ(ch.dirty, 1u) << "unwritten blocks behind a header that says clean";
+    }
+
+    // The crash: the process memory is gone; only the image is on disk.
+    XStore::ClearZoneMapRegistryForTests();
+    XStore::ClearCatIdxRegistryForTests();
+    SparseCopy((images / "2023.zmap").string(), zmap_path);
+    SparseCopy((images / "2023.catidx").string(), catidx_path);
+    ASSERT_TRUE(walring::Checkpointer::Instance().RunCycle());
+    store.InitDB();
+
+    EXPECT_EQ(ReadZmapHeader(zmap_path).dirty, 0u) << "rebuilt and marked clean";
+    ZoneMapFile &rebuilt = XStore::GetOrOpenZoneMap(db, 2023, kWideRowLength);
+    auto stats = rebuilt.TryGetBlockStats(first_block + 2);
+    ASSERT_TRUE(stats.has_value());
+    EXPECT_EQ((*stats)[0].valid_count, 3u) << "the stale image was trusted";
+    EXPECT_DOUBLE_EQ((*stats)[0].sum_value, 500.0 + 501.0 + 502.0);
+    CatIdxFile &cat = XStore::GetOrOpenCatIdx(db, 2023, kWideRowLength);
+    EXPECT_TRUE(cat.MightContain(first_block + 2, 0, EncodeFDataForCatIdx(xstore_test::FDouble(501.0))));
+}
+
+} // namespace

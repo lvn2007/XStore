@@ -196,8 +196,10 @@ TEST(CatIdxFileTest, MightContainOnNeverTouchedBlockDoesNotGrowFileButUpdateRowD
 
     CatIdxObservation obs{/*column_idx=*/0, EncodeFDataForCatIdx(val), /*is_present=*/true};
     f.UpdateRow(/*row_index=*/5, {obs});
+    EXPECT_EQ(file_size(), size_after_open) << "UpdateRow only changes the block in memory";
+    ASSERT_TRUE(f.FlushDirtyForTests());
     EXPECT_GT(file_size(), size_after_open)
-        << "UpdateRow (a real mutation) must still write through";
+        << "a real mutation must reach the file when the block is written";
 }
 
 TEST(CatIdxFileTest, AppendBitmapSectionThenExactLookupWorks) {
@@ -301,6 +303,7 @@ TEST(CatIdxFileTest, InvalidatingTheBitmapSectionGivesItsBytesBackAndTheNextSect
     XStore_Proto::FData v; v.set_int64data(9);
     const std::string enc = EncodeFDataForCatIdx(v);
     f.UpdateRow(0, {CatIdxObservation{0, enc, true}});
+    ASSERT_TRUE(f.FlushDirtyForTests());
     const auto bloom_only = std::filesystem::file_size(path);
 
     std::vector<uint64_t> rows;
@@ -332,6 +335,7 @@ TEST(CatIdxFileTest, AppendBitmapSectionReplacesADeadTailLeftByAnOlderBuild) {
         CatIdxFile f;
         ASSERT_TRUE(f.Open(path, 64, 1));
         f.UpdateRow(0, {CatIdxObservation{0, enc, true}});
+        ASSERT_TRUE(f.FlushDirtyForTests());
         bloom_only = std::filesystem::file_size(path);
     }
     { std::ofstream tail(path, std::ios::binary | std::ios::app); tail << std::string(100000, 'x'); }
@@ -1559,6 +1563,7 @@ TEST(CatIdxBloomPositionTest, ColumnLimitSkipsValuesPastTheSnapshotWidth) {
         CatIdxFile f;
         EXPECT_TRUE(f.Open(path, kDiffRowLength, kWidth));
         write(f);
+        EXPECT_TRUE(f.FlushDirtyForTests());
         return ReadFileBytes(path);
     };
     const std::string limited = fold("limited.catidx", [&](CatIdxFile &f) {
@@ -1616,3 +1621,143 @@ TEST(CatIdxBloomPositionTest, KeepOldRebuildSharesTheViewAndItsColumnLimit) {
 }
 
 } // namespace
+
+// Write-behind: an insert only dirties its bloom block in memory; the block reaches the file when it leaves the cache,
+// at MarkClean / FinishRebuild / AppendBitmapSection, and when the object is destroyed. The dirty flag is on disk before the
+// first change, so a crash in between is rebuilt at the next start (the same as for a write-through file).
+namespace {
+
+constexpr uint16_t kWbRowLength = 16384; // -> 128 rows per block
+constexpr uint64_t kWbRpb = 128;
+
+std::string WbEnc(int64_t v) {
+    XStore_Proto::FData f;
+    f.set_int64data(v);
+    return EncodeFDataForCatIdx(f);
+}
+
+// Restores the process-wide cache budget when a test ends, however it ends.
+struct SidecarBudgetGuard {
+    ~SidecarBudgetGuard() { SetSidecarCacheBudgetForTests(xstore::SidecarCacheDefaultBudget()); }
+};
+
+} // namespace
+
+TEST(CatIdxWriteBehindTest, ManyRowsOfOneBlockAreWrittenOnceNotPerRow) {
+    std::string path = TempCatIdxPath("wb_once.catidx");
+    std::filesystem::remove(path);
+    CatIdxFile f;
+    ASSERT_TRUE(f.Open(path, kWbRowLength, 4));
+    for (int64_t i = 0; i < 100; ++i) f.UpdateRow(static_cast<uint64_t>(i), {{1, WbEnc(i), true}});
+    EXPECT_EQ(f.BlockWritesForTests(), 0u) << "100 rows of one block must not write the block 100 times";
+    EXPECT_TRUE(f.MightContain(0, 1, WbEnc(57)));
+    ASSERT_TRUE(f.MarkClean());
+    EXPECT_EQ(f.BlockWritesForTests(), 1u);
+
+    CatIdxFile reopened;
+    ASSERT_TRUE(reopened.Open(path, kWbRowLength, 4));
+    for (int64_t i = 0; i < 100; ++i) EXPECT_TRUE(reopened.MightContain(0, 1, WbEnc(i))) << i;
+}
+
+TEST(CatIdxWriteBehindTest, BlocksPushedOutOfTheCacheAreStillAnsweredAndSurviveDestruction) {
+    std::string path = TempCatIdxPath("wb_evict.catidx");
+    std::filesystem::remove(path);
+    const uint64_t blocks = XStoreTunables::SIDECAR_CACHE_MAX_BLOCKS * 2 + 7; // well past the per-file cap
+    {
+        CatIdxFile f;
+        ASSERT_TRUE(f.Open(path, kWbRowLength, 4));
+        for (uint64_t b = 0; b < blocks; ++b) f.UpdateRow(b * kWbRpb + 3, {{2, WbEnc(static_cast<int64_t>(b)), true}});
+        EXPECT_GT(f.BlockWritesForTests(), 0u) << "blocks past the cap must have been written on eviction";
+        EXPECT_LE(f.BlockWritesForTests(), blocks - XStoreTunables::SIDECAR_CACHE_MIN_BLOCKS);
+        for (uint64_t b = 0; b < blocks; ++b) EXPECT_TRUE(f.MightContain(b, 2, WbEnc(static_cast<int64_t>(b)))) << b;
+        // No MarkClean: the destructor writes what is still dirty.
+    }
+    CatIdxFile reopened;
+    ASSERT_TRUE(reopened.Open(path, kWbRowLength, 4));
+    for (uint64_t b = 0; b < blocks; ++b) EXPECT_TRUE(reopened.MightContain(b, 2, WbEnc(static_cast<int64_t>(b)))) << b;
+}
+
+TEST(CatIdxWriteBehindTest, ABatchedFoldOfManyBlocksIsAnsweredAndPersisted) {
+    std::string path = TempCatIdxPath("wb_batch.catidx");
+    std::filesystem::remove(path);
+    const uint64_t blocks = XStoreTunables::SIDECAR_CACHE_MAX_BLOCKS + 20;
+    {
+        CatIdxFile f;
+        ASSERT_TRUE(f.Open(path, kWbRowLength, 4));
+        for (uint64_t b = 0; b < blocks; ++b) f.UpdateRow(b * kWbRpb, {{0, WbEnc(1000 + static_cast<int64_t>(b)), true}});
+        ASSERT_TRUE(f.MarkClean());
+        EXPECT_EQ(ReadCatIdxHeader(path).dirty, 0u);
+        EXPECT_EQ(ReadCatIdxHeader(path).block_count, blocks);
+    }
+    CatIdxFile reopened;
+    ASSERT_TRUE(reopened.Open(path, kWbRowLength, 4));
+    for (uint64_t b = 0; b < blocks; ++b) EXPECT_TRUE(reopened.MightContain(b, 0, WbEnc(1000 + static_cast<int64_t>(b)))) << b;
+}
+
+TEST(CatIdxWriteBehindTest, AFoldInvalidatesTheBitmapSectionAtOnceNotAtTheFlush) {
+    std::string path = TempCatIdxPath("wb_bitmap_invalidate.catidx");
+    std::filesystem::remove(path);
+    CatIdxFile f;
+    ASSERT_TRUE(f.Open(path, kWbRowLength, 2));
+    f.UpdateRow(0, {{0, WbEnc(5), true}});
+    ASSERT_TRUE(f.AppendBitmapSection({{0, {{WbEnc(5), {0}}}}}));
+    ASSERT_TRUE(f.HasBitmapSection());
+    ASSERT_FALSE(f.LookupExact(0, WbEnc(5)) == std::nullopt);
+
+    f.UpdateRow(1, {{0, WbEnc(6), true}}); // the block is only dirty in memory here
+    EXPECT_FALSE(f.HasBitmapSection()) << "the directory no longer describes the rows";
+    EXPECT_FALSE(f.LookupExact(0, WbEnc(5)).has_value());
+    EXPECT_EQ(ReadCatIdxHeader(path).bitmap_section_offset, 0u) << "the header must stop admitting the section before any flush";
+}
+
+TEST(CatIdxWriteBehindTest, ABitmapSectionIsAppendedAfterTheBlocksStillDirty) {
+    std::string path = TempCatIdxPath("wb_bitmap_append.catidx");
+    std::filesystem::remove(path);
+    {
+        CatIdxFile f;
+        ASSERT_TRUE(f.Open(path, kWbRowLength, 2));
+        f.UpdateRow(3 * kWbRpb, {{0, WbEnc(9), true}}); // block 3: dirty, not in the file yet
+        ASSERT_TRUE(f.AppendBitmapSection({{0, {{WbEnc(9), {3 * kWbRpb}}}}}, f.WriteCount()));
+        ASSERT_TRUE(f.MarkClean());
+    }
+    CatIdxFile reopened;
+    ASSERT_TRUE(reopened.Open(path, kWbRowLength, 2));
+    EXPECT_TRUE(reopened.MightContain(3, 0, WbEnc(9)));
+    EXPECT_TRUE(reopened.HasBitmapSection());
+    auto rows = reopened.LookupExact(0, WbEnc(9));
+    ASSERT_TRUE(rows.has_value());
+    EXPECT_EQ(*rows, (std::vector<uint64_t>{3 * kWbRpb}));
+}
+
+TEST(CatIdxWriteBehindTest, AnExhaustedBudgetShrinksTheCacheToItsFloor) {
+    SidecarBudgetGuard restore;
+    std::string path = TempCatIdxPath("wb_budget.catidx");
+    std::filesystem::remove(path);
+    CatIdxFile f;
+    ASSERT_TRUE(f.Open(path, kWbRowLength, 4));
+    SetSidecarCacheBudgetForTests(0);
+    const uint64_t blocks = 30;
+    for (uint64_t b = 0; b < blocks; ++b) f.UpdateRow(b * kWbRpb, {{0, WbEnc(static_cast<int64_t>(b)), true}});
+    EXPECT_GE(f.BlockWritesForTests(), blocks - XStoreTunables::SIDECAR_CACHE_MIN_BLOCKS)
+        << "over budget, only the floor stays in memory";
+    for (uint64_t b = 0; b < blocks; ++b) EXPECT_TRUE(f.MightContain(b, 0, WbEnc(static_cast<int64_t>(b)))) << b;
+}
+
+TEST(CatIdxWriteBehindTest, ABlockThatCannotBeWrittenStaysInMemoryAndIsRetried) {
+    std::string path = TempCatIdxPath("wb_failed_flush.catidx");
+    std::filesystem::remove(path);
+    const uint64_t blocks = XStoreTunables::SIDECAR_CACHE_MAX_BLOCKS + 10;
+    CatIdxFile f;
+    ASSERT_TRUE(f.Open(path, kWbRowLength, 4));
+    {
+        xstore_fault::ScopedFdFault fail(xstore_fault::FdOp::kPwrite, path, /*skip_calls=*/0, /*fail_calls=*/1000000, EIO);
+        for (uint64_t b = 0; b < blocks; ++b) f.UpdateRow(b * kWbRpb, {{0, WbEnc(static_cast<int64_t>(b)), true}});
+        for (uint64_t b = 0; b < blocks; ++b) EXPECT_TRUE(f.MightContain(b, 0, WbEnc(static_cast<int64_t>(b)))) << "block " << b << " lost";
+        EXPECT_FALSE(f.MarkClean()) << "unwritten blocks: the index must stay dirty";
+    }
+    EXPECT_EQ(ReadCatIdxHeader(path).dirty, 1u);
+    EXPECT_TRUE(f.MarkClean()) << "the disk is back: the retry writes them";
+    CatIdxFile reopened;
+    ASSERT_TRUE(reopened.Open(path, kWbRowLength, 4));
+    for (uint64_t b = 0; b < blocks; ++b) EXPECT_TRUE(reopened.MightContain(b, 0, WbEnc(static_cast<int64_t>(b)))) << b;
+}

@@ -11,7 +11,7 @@ SSH = os.environ.get("XS_SSH", "ssh -o BatchMode=yes").split()
 SERVER, CLIENT, PORT, MNT = "172.16.5.134", "172.16.5.136", 9498, "/mnt/xsfault"
 W = "/NVME_RAID-0/faultimg/logw"
 CTL = "sudo %s/logw_ctl.sh " % W
-BIN = "/home/ubuntu/zmfix/build/XStore"
+BIN = os.environ.get("XS_BIN", "/home/ubuntu/zmfix/build/XStore")   # XS_BIN: another build dir (the server is <XS_BIN>.<variant>)
 CB = "cd ~/fzclient && LD_LIBRARY_PATH=$PWD/lib ./"
 ROWS, DB, MARGIN = 12000, "FZ", 100
 KINDS = ("freeze", "write", "thaw", "quiet", "removal", "first", "latequiet")

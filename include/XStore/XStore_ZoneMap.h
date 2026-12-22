@@ -5,6 +5,7 @@
 #include <type_traits>
 #include "include/DataStructs/WriterPreferredMutex.h"
 #include "include/XStore/XStore_Tunables.h"
+#include "include/XStore/XStore_SidecarCache.h"
 
 namespace xstore {
 class PendingMap;
@@ -207,11 +208,11 @@ public:
     // subsequent InitDB() run.
     [[nodiscard]] bool Open(const std::string &path, uint16_t row_length, uint32_t tracked_column_count = XStoreTunables::ZONE_MAP_MAX_TRACKED_COLUMNS);
 
-    // Folds each observation into the block containing row_index and
-    // pwrite()s that block back to disk before returning -- write-through,
-    // no buffered state a crash can lose (see the Task 2 design note in the
-    // plan for why this isn't a write-back cache). The in-memory cache below
-    // only saves a repeat pread() when consecutive calls hit the same block.
+    // Folds each observation into the block containing row_index, in memory. The block is written back (pwrite) when it
+    // leaves the cache, at MarkClean / FinishRebuild, before a range delete or an inexact mark, and at destruction
+    // (write-behind). A crash before that loses nothing a rebuild does not give back: the file is marked dirty on disk
+    // before the first change, and a start that finds it dirty rebuilds it. Reads see the cached block, so they are
+    // current at once.
     // pad_to is REQUIRED (no default) so every caller is found at compile
     // time (Task 2: observations now only cover present columns, so this
     // tells UpdateRow how far -- e.g. the row's tracked_column_count -- to
@@ -422,6 +423,11 @@ public:
 
     // Number of successful header dirty-mark writes (test-visible).
     [[nodiscard]] uint64_t DirtyMarkWritesForTests() const;
+    // Stats blocks written to the file by the fold paths so far (not the inexact marks: MarkWritesForTests).
+    [[nodiscard]] uint64_t BlockWritesForTests() const;
+    // Writes every unwritten block now (also the old index of a keep-old rebuild), so a test can read the files' bytes while
+    // the object is alive.
+    bool FlushDirtyForTests();
 
 private:
     std::shared_ptr<xstore::PendingMap> pending_;   // see AttachPending; read lock-free on the query path
@@ -433,6 +439,7 @@ private:
         // still counts a null.
         uint64_t fold_end = 0;
         bool fold_end_known = false;
+        bool dirty = false; // changed since it was last written to the file (write-behind, see FlushAllDirty)
     };
     // Every method that writes index content calls this first (mutex_ held):
     // one predictable branch once the flag is on disk.
@@ -446,15 +453,23 @@ private:
     void MarkDirtyOnDisk();
 
     CachedBlock &EnsureBlockLoaded(uint64_t block_index);
-    void UpdateRowLocked(uint64_t row_index, const std::vector<ZoneMapObservation> &observations, uint32_t pad_to);
+    void UpdateRowLocked(uint64_t row_index, const std::vector<ZoneMapObservation> &observations, uint32_t pad_to, bool write_through);
     // The fold of one row into its (loaded) block, shared by UpdateRowLocked and RebuildFoldRows.
     // get(i) returns observation i of the row by value (the dense array element, or one built from the compact arrays).
     template <class Get>
     void FoldRowIntoBlock(CachedBlock &block, uint64_t row_index, size_t count, uint32_t pad_to, Get get);
     // The batch fold shared by UpdateRows and RebuildFoldRows: every row with keep(row) true. mutex_ held.
+    // write_through: write the touched blocks before returning (rebuild builders get a failure back); otherwise a block is
+    // written when it leaves the cache, at MarkClean / FinishRebuild, before a range delete or an inexact mark, or when
+    // the object is destroyed.
     template <class Keep>
-    [[nodiscard]] bool FoldBatchLocked(const ZoneMapFoldView &view, Keep keep);
-    [[nodiscard]] bool WriteBlock(uint64_t block_index, const CachedBlock &block);
+    [[nodiscard]] bool FoldBatchLocked(const ZoneMapFoldView &view, Keep keep, bool write_through);
+    // Writes the block and clears its dirty flag; false if the write failed (it stays dirty).
+    [[nodiscard]] bool WriteBlock(uint64_t block_index, CachedBlock &block);
+    // Writes every dirty block, lowest first; false if any write failed. mutex_ held.
+    [[nodiscard]] bool FlushAllDirty();
+    // Forgets every cached block without writing it (the file is being truncated or replaced, or is unlinked). mutex_ held.
+    void DropCache();
     void TouchLru(uint64_t block_index);
     void MarkInexactLocked(uint64_t first_row, uint64_t last_row);
     void MarkInexactRunLocked(uint64_t first_row, uint64_t last_row); // rows all below F or folded
@@ -480,7 +495,7 @@ private:
     RebuildWatermark fold_;          // folded group prefixes of a parallel live rebuild (inactive otherwise)
     std::atomic<bool> rebuilding_{false}; // frontier_ != kNoRebuild; written under mutex_, read without it
     std::atomic<uint32_t> pins_{0};       // live Pin objects
-    std::unordered_map<uint64_t, CachedBlock> cache_; // pure read-cache, always disk-coherent
+    std::unordered_map<uint64_t, CachedBlock> cache_; // a block with dirty set is ahead of the file
     std::vector<uint64_t> lru_order_; // most-recently-touched at the back
     // GetOrOpenZoneMap hands out a ZoneMapFile& to one shared, process-wide
     // instance per (db,year) -- every server worker thread touching the
@@ -493,4 +508,6 @@ private:
     std::string path_;                    // set by Open; the keep-old begin creates path_ + ".new"
     std::unique_ptr<ZoneMapFile> old_;    // keep-old rebuild only: the old index, until FinishRebuild (under mutex_)
     std::atomic<uint32_t> old_width_{0};  // old_'s width, 0 without old_; written under mutex_, read without it
+    uint64_t block_writes_ = 0;           // blocks written by WriteBlock, under mutex_
+    size_t cached_bytes_ = 0;             // this object's share of xstore::g_sidecar_cache_bytes, under mutex_
 };

@@ -93,8 +93,10 @@ off_t CatIdxFile::BloomSectionFileOffset(uint64_t block_index) const {
 
 void CatIdxFile::EnsureBlockLoaded(uint64_t block_index) {
     if (cache_.count(block_index) > 0) {
-        lru_order_.erase(std::remove(lru_order_.begin(), lru_order_.end(), block_index), lru_order_.end());
-        lru_order_.push_back(block_index);
+        if (lru_order_.back() != block_index) { // the common case, a stream working in one block, moves nothing
+            lru_order_.erase(std::remove(lru_order_.begin(), lru_order_.end(), block_index), lru_order_.end());
+            lru_order_.push_back(block_index);
+        }
         return;
     }
 
@@ -127,45 +129,55 @@ void CatIdxFile::EnsureBlockLoaded(uint64_t block_index) {
 
     cache_[block_index] = std::move(entries);
     lru_order_.push_back(block_index);
+    cached_bytes_ += bytes_to_read;
+    xstore::SidecarCacheAdd(bytes_to_read);
     EvictIfOverCapacity();
 }
 
 void CatIdxFile::EvictIfOverCapacity() {
-    while (cache_.size() > XStoreTunables::CATIDX_HOT_CACHE_BLOCKS && !lru_order_.empty()) {
-        uint64_t victim = lru_order_.front();
+    while (xstore::SidecarCacheOver(cache_.size()) && !lru_order_.empty()) {
+        const uint64_t victim = lru_order_.front();
+        // A block that cannot be written stays cached and dirty (its bloom bits exist nowhere else); the next eviction
+        // attempt, MarkClean, FinishRebuild and the destructor retry it.
+        if (dirty_.count(victim) != 0 && !FlushBlock(victim)) return;
         lru_order_.erase(lru_order_.begin());
-        cache_.erase(victim); // read-cache only, no flush needed -- UpdateRow is already write-through
+        cache_.erase(victim);
+        const size_t bytes = header_.tracked_column_count * sizeof(BloomEntry);
+        cached_bytes_ -= bytes;
+        xstore::SidecarCacheSub(bytes);
     }
 }
 
-bool CatIdxFile::FlushBlock(uint64_t block_index) {
-    auto it = cache_.find(block_index);
-    if (it == cache_.end()) return true;
-    ++write_count_;
-    EnsureDirtyOnDisk(); // covers the invalidation, bloom-block and block_count header writes below
-    off_t offset = BloomSectionFileOffset(block_index);
-    size_t bytes = header_.tracked_column_count * sizeof(BloomEntry);
+void CatIdxFile::DropCache() {
+    cache_.clear();
+    lru_order_.clear();
+    dirty_.clear();
+    xstore::SidecarCacheSub(cached_bytes_);
+    cached_bytes_ = 0;
+}
 
+void CatIdxFile::MarkBlockDirty(uint64_t block_index) {
+    ++write_count_;
+    EnsureDirtyOnDisk(); // covers the invalidation, bloom-block and block_count header writes of the flush
     // The bitmap directory is a BITMAP BUILD-TIME SNAPSHOT of real row data, so
-    // ANY bloom write to an already-bitmapped file means the underlying rows
+    // ANY bloom change to an already-bitmapped file means the underlying rows
     // changed since that snapshot was taken and the directory can no longer be
     // trusted -- it would report backfilled matches as absent (false negative)
     // and overwritten/deleted rows as still matching (false positive).
-    // Invalidate on any write, not just one that would physically overlap the
-    // directory bytes: an overlap-only check (what this used to do) never
-    // trips for a write into a block index that already existed at bitmap build
-    // time, since bitmap_section_offset sits past every such block, which is
-    // exactly the common backfill/overwrite case. Self-heals the same way as
-    // before -- the next bitmap build pass sees HasBitmapSection() == false (its
-    // own idempotency check) and rebuilds the directory from scratch over the
-    // now-current row data; until then queries correctly fall back to
-    // bloom+real-scan. Same "always fully re-derivable from real row data"
-    // precedent as the zone-map feature's version-bump-discards elsewhere in
-    // this codebase. UpdateRow/FlushBlock on an already-bitmapped cold year is
-    // rare (bitmap build only ever targets closed years), so the extra header
-    // rewrite is not a hot-path cost.
+    // Invalidate on any change, not just one that would physically overlap the
+    // directory bytes: an overlap-only check never trips for a write into a
+    // block index that already existed at bitmap build time, since
+    // bitmap_section_offset sits past every such block, which is exactly the
+    // common backfill/overwrite case. Done when the block is changed in memory,
+    // not when it is written: a query asks HasBitmapSection / LookupExact long
+    // before the block leaves the cache. Self-heals as before -- the next bitmap
+    // build pass sees HasBitmapSection() == false (its own idempotency check)
+    // and rebuilds the directory from scratch over the now-current row data;
+    // until then queries correctly fall back to bloom+real-scan. UpdateRow on
+    // an already-bitmapped cold year is rare (bitmap build only ever targets
+    // closed years), so the extra header rewrite is not a hot-path cost.
     if (header_.bitmap_section_offset != 0) {
-        spdlog::warn("[CATIDX] - Block {} write into an already-bitmapped file -- invalidating "
+        spdlog::warn("[CATIDX] - Block {} changed in an already-bitmapped file -- invalidating "
                      "the bitmap section; next bitmap build pass will rebuild it", block_index);
         header_.bitmap_section_offset = 0;
         [[maybe_unused]] ssize_t invalidate_written = pwrite(fd_, &header_, sizeof(header_), 0);
@@ -177,25 +189,51 @@ bool CatIdxFile::FlushBlock(uint64_t block_index) {
             spdlog::warn("[CATIDX] - Could not cut the dropped bitmap section off the file");
         }
     }
+    dirty_.insert(block_index);
+}
+
+bool CatIdxFile::FlushAllDirty() {
+    if (dirty_.empty()) return true;
+    std::vector<uint64_t> blocks(dirty_.begin(), dirty_.end());
+    std::sort(blocks.begin(), blocks.end()); // block_count then moves once, and the writes run in file order
+    bool all_written = true;
+    for (uint64_t b : blocks) all_written &= FlushBlock(b);
+    return all_written;
+}
+
+bool CatIdxFile::FlushDirtyForTests() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    bool ok = FlushAllDirty();
+    if (old_ != nullptr) ok &= old_->FlushDirtyForTests();
+    return ok;
+}
+
+uint64_t CatIdxFile::BlockWritesForTests() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return block_writes_;
+}
+
+bool CatIdxFile::FlushBlock(uint64_t block_index) {
+    auto it = cache_.find(block_index);
+    if (it == cache_.end() || dirty_.count(block_index) == 0) return true;
+    EnsureDirtyOnDisk(); // covers the bloom-block and block_count header writes below
+    off_t offset = BloomSectionFileOffset(block_index);
+    size_t bytes = header_.tracked_column_count * sizeof(BloomEntry);
 
     // pwrite past the current end-of-file is standard sparse-file growth on
     // Linux -- no ftruncate needed first (this codebase already relies on
     // that pattern elsewhere for data files).
     ssize_t written = pwrite(fd_, it->second.data(), bytes, offset);
     if (written != static_cast<ssize_t>(bytes)) {
-        // Write-through is the whole point (see UpdateRow) -- a short/failed
-        // write here means the in-memory cache_ entry is now ahead of what's
-        // durable on disk. Log-and-continue, matching ZoneMapFile::UpdateRow's
-        // handling of the equivalent failure (UpdateRow's signature has no
-        // failure-reaction path in this plan).
+        // The in-memory cache_ entry is now ahead of what's on disk, and stays dirty: the caller does not drop it
+        // (eviction) or does not call the index clean (MarkClean, FinishRebuild), and the next flush retries.
         spdlog::error("[CATIDX] - Short/failed write to block {}", block_index);
     }
 
     // This is the only place a never-touched block's existence becomes
     // durable -- moved here from EnsureBlockLoaded so a pure read
-    // (MightContain) never bumps block_count/rewrites the header. FlushBlock
-    // is only ever called from UpdateRow (a genuine mutation), so this is
-    // still write-through for every real write. Guarded on the data write
+    // (MightContain) never bumps block_count/rewrites the header. Only a block
+    // that was changed is ever written. Guarded on the data write
     // actually having succeeded (Minor #6) -- a short/failed write must not
     // be recorded as if it durably landed.
     if (written != static_cast<ssize_t>(bytes)) return false;
@@ -207,6 +245,8 @@ bool CatIdxFile::FlushBlock(uint64_t block_index) {
             return false;
         }
     }
+    dirty_.erase(block_index);
+    ++block_writes_;
     return true;
 }
 
@@ -218,18 +258,19 @@ void CatIdxFile::UpdateRow(uint64_t row_index, const std::vector<CatIdxObservati
         if (old_ != nullptr) old_->UpdateRow(row_index, observations);
         if (row_index >= frontier_ && fold_.FoldedEnd(row_index) <= row_index) return;
     }
-    UpdateRowLocked(row_index, observations);
+    UpdateRowLocked(row_index, observations, /*write_through=*/false);
 }
 
 void CatIdxFile::RebuildFoldRow(uint64_t row_index, const std::vector<CatIdxObservation> &observations) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (frontier_ == kNoRebuild || row_index < frontier_) return; // not rebuilding, or already folded
-    UpdateRowLocked(row_index, observations);
+    UpdateRowLocked(row_index, observations, /*write_through=*/true); // the builder is told of a failed write
 }
 
-void CatIdxFile::UpdateRowLocked(uint64_t row_index, const std::vector<CatIdxObservation> &observations) {
+void CatIdxFile::UpdateRowLocked(uint64_t row_index, const std::vector<CatIdxObservation> &observations, bool write_through) {
     uint64_t block_index = BlockIndexForRow(row_index, rows_per_block_);
     EnsureBlockLoaded(block_index);
+    MarkBlockDirty(block_index);
 
     auto &entries = cache_[block_index];
     for (const auto &obs : observations) {
@@ -237,27 +278,27 @@ void CatIdxFile::UpdateRowLocked(uint64_t row_index, const std::vector<CatIdxObs
         BloomSetBits(entries[obs.column_idx].data(),
                      BloomValueOfEncoded(obs.column_idx, obs.encoded_value.data(), obs.encoded_value.size()));
     }
-    static_cast<void>(FlushBlock(block_index)); // write-through, same immediacy as ZoneMapFile::UpdateRow
+    if (write_through) static_cast<void>(FlushBlock(block_index)); // a failed write is logged and the block stays dirty
 }
 
 void CatIdxFile::UpdateRows(const CatIdxFoldView &view) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (frontier_ != kNoRebuild) [[unlikely]] { // same rules as UpdateRow, row by row
         if (old_ != nullptr) old_->UpdateRows(view);
-        static_cast<void>(FoldBatchLocked(view, [this](uint64_t row) { return row < frontier_ || fold_.FoldedEnd(row) > row; }));
+        static_cast<void>(FoldBatchLocked(view, [this](uint64_t row) { return row < frontier_ || fold_.FoldedEnd(row) > row; }, false));
         return;
     }
-    static_cast<void>(FoldBatchLocked(view, [](uint64_t) { return true; })); // a failed write is logged in FlushBlock
+    static_cast<void>(FoldBatchLocked(view, [](uint64_t) { return true; }, false)); // written later: see MarkBlockDirty
 }
 
 bool CatIdxFile::RebuildFoldRows(const CatIdxFoldBatch &batch) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (frontier_ == kNoRebuild) return true;
-    return FoldBatchLocked(batch.View(), [this](uint64_t row) { return row >= frontier_; }); // below F: already folded
+    return FoldBatchLocked(batch.View(), [this](uint64_t row) { return row >= frontier_; }, true); // below F: already folded
 }
 
 template <class Keep>
-bool CatIdxFile::FoldBatchLocked(const CatIdxFoldView &view, Keep keep) {
+bool CatIdxFile::FoldBatchLocked(const CatIdxFoldView &view, Keep keep, bool write_through) {
     bool all_written = true;
     std::vector<BloomEntry> *entries = nullptr;
     uint64_t block_index = 0;
@@ -268,9 +309,9 @@ bool CatIdxFile::FoldBatchLocked(const CatIdxFoldView &view, Keep keep) {
         if (!keep(row_index)) continue;
         const uint64_t b = BlockIndexForRow(row_index, rows_per_block_);
         if (entries == nullptr || b != block_index) {
-            // Flush before loading the next block, as the per-row path does, so a reload reads what was folded.
-            if (entries != nullptr) all_written &= FlushBlock(block_index);
+            // A block leaving the cache is written first (EvictIfOverCapacity), so a reload reads what was folded.
             EnsureBlockLoaded(b);
+            MarkBlockDirty(b);
             entries = &cache_[b];
             block_index = b;
         }
@@ -280,7 +321,7 @@ bool CatIdxFile::FoldBatchLocked(const CatIdxFoldView &view, Keep keep) {
             BloomSetBits((*entries)[value.ColumnIdx()].data(), value);
         }
     }
-    if (entries != nullptr) all_written &= FlushBlock(block_index);
+    if (write_through) all_written &= FlushAllDirty();
     return all_written;
 }
 
@@ -341,6 +382,11 @@ bool CatIdxFile::AppendBitmapSection(const std::unordered_map<uint32_t, std::map
         return false;
     }
     EnsureDirtyOnDisk(); // covers the bitmap-section append and its header commit
+    // The section starts where the bloom blocks end, and block_count only counts blocks that were written.
+    if (!FlushAllDirty()) {
+        spdlog::error("[CATIDX] - Could not write the changed bloom blocks before the bitmap-section append; not committing");
+        return false;
+    }
 
     struct stat st{};
     if (fstat(fd_, &st) != 0) {
@@ -487,6 +533,7 @@ void CatIdxFile::MarkDirty() {
 bool CatIdxFile::MarkClean() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (frontier_ != kNoRebuild) return false; // half-built: must stay dirty
+    if (!FlushAllDirty()) return false;        // a block still only in memory: the index is not complete on disk
     if (fdatasync(fd_) != 0) return false;
     if (!dirty_on_disk_ && header_.dirty == 0) return true; // dirty=1 may be on disk unsynced (new file, failed mark)
     header_.dirty = 0;
@@ -517,6 +564,9 @@ void CatIdxFile::AdoptOpenState(CatIdxFile &from) noexcept {
     dirty_on_disk_ = from.dirty_on_disk_;
     cache_ = std::move(from.cache_);
     lru_order_ = std::move(from.lru_order_);
+    dirty_ = std::move(from.dirty_);        // unwritten blocks go with the file they belong to
+    cached_bytes_ = from.cached_bytes_;     // the process-wide count is unchanged: the bytes only changed owner
+    from.cached_bytes_ = 0;
     // path_ stays empty: the name now belongs to the new file (the old one is unlinked and never begins a rebuild).
 }
 
@@ -542,8 +592,7 @@ bool CatIdxFile::BeginKeepOldLocked(uint32_t new_tracked_column_count) {
     width_.store(header_.tracked_column_count, std::memory_order_release);
     dirty_on_disk_ = true;
     ++dirty_mark_writes_;
-    cache_.clear();
-    lru_order_.clear();
+    DropCache(); // keep-old: the blocks went to old_ (AdoptOpenState); in place: the file was just truncated
     frontier_ = 0;
     fold_.Reset(0, 0);
     old_width_.store(old_->header_.tracked_column_count, std::memory_order_release);
@@ -577,8 +626,7 @@ bool CatIdxFile::BeginRebuildLocked(uint32_t new_tracked_column_count) {
         // through EnsureDirtyOnDisk, and FinishRebuild refuses to end the rebuild until it is durable.
         spdlog::error("[CATIDX] - Failed to write the fresh header of a rebuild");
     }
-    cache_.clear();
-    lru_order_.clear();
+    DropCache(); // keep-old: the blocks went to old_ (AdoptOpenState); in place: the file was just truncated
     frontier_ = 0;
     fold_.Reset(0, 0);
     rebuilding_.store(true, std::memory_order_release);
@@ -618,9 +666,17 @@ bool CatIdxFile::FinishRebuild() {
         spdlog::error("[CATIDX] - The rebuilt index has no durable header yet; it stays in rebuild");
         return false;
     }
+    if (!FlushAllDirty()) {
+        spdlog::error("[CATIDX] - The rebuilt index has blocks that could not be written yet; it stays in rebuild");
+        return false;
+    }
     frontier_ = kNoRebuild;
     fold_.Reset(0, 0);
     old_width_.store(0, std::memory_order_release);
+    if (old_ != nullptr) { // unlinked: nothing to write its unwritten blocks to
+        std::lock_guard<std::mutex> old_lock(old_->mutex_);
+        old_->DropCache();
+    }
     old_.reset(); // closes the old (unlinked) file
     rebuilding_.store(false, std::memory_order_release);
     return true;
@@ -632,7 +688,14 @@ uint64_t CatIdxFile::DirtyMarkWritesForTests() const {
 }
 
 CatIdxFile::~CatIdxFile() {
-    if (fd_ >= 0) close(fd_);
+    if (fd_ >= 0) {
+        try {
+            if (!FlushAllDirty()) spdlog::error("[CATIDX] - Closing with bloom blocks that could not be written; the next start rebuilds");
+        } catch (...) { // a destructor must not throw; the dirty flag is on disk, so a start rebuilds the index
+        }
+        close(fd_);
+    }
+    xstore::SidecarCacheSub(cached_bytes_);
 }
 
 std::mutex XStore::catidx_registry_mutex_;
@@ -687,7 +750,7 @@ CatIdxFile& XStore::GetOrOpenCatIdxLocked(std::string_view db_base_path, unsigne
             }
             break;
         }
-        catidx_registry_.erase(*victim); // ~CatIdxFile() closes the fd -- no flush needed, already durable (write-through UpdateRow)
+        catidx_registry_.erase(*victim); // ~CatIdxFile() writes the blocks still dirty, then closes the fd
         catidx_registry_lru_.erase(victim);
     }
     if (catidx_registry_.size() < XStoreTunables::CATIDX_REGISTRY_CAP) catidx_over_cap_warned = false;

@@ -154,9 +154,11 @@ inline std::string EncodeFDataForCatIdx(const XStore_Proto::FData &f_data) {
 #include <mutex>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "XStore/XStore_Crc32c.h"
+#include "XStore/XStore_SidecarCache.h"
 #include "XStore/XStore_Tunables.h"
 #include "XStore/XStore_ZoneMap.h" // reuse RowsPerBlock/BlockIndexForRow -- same block geometry as .zmap
 
@@ -402,8 +404,9 @@ public:
     // 0x7ffff000 per call), and the write fails once fail_after_bytes have been written. SIZE_MAX, SIZE_MAX = no limit.
     static void SetBitmapWriteLimitsForTests(size_t max_bytes_per_call, size_t fail_after_bytes);
 
-    // Number of bloom blocks written (FlushBlock) through this object since it was opened; in memory only, so a caller that
-    // compares two readings must hold a Pin across them (the registry cannot then replace the object).
+    // Number of bloom blocks changed (folded into) through this object since it was opened, one per block per update call;
+    // in memory only, so a caller that compares two readings must hold a Pin across them (the registry cannot then replace
+    // the object).
     [[nodiscard]] uint64_t WriteCount() {
         std::lock_guard<std::mutex> lock(mutex_);
         return write_count_;
@@ -455,6 +458,10 @@ public:
 
     // Number of successful header dirty-mark writes (test-visible).
     [[nodiscard]] uint64_t DirtyMarkWritesForTests() const;
+    // Bloom blocks written to the file so far (not counting the bitmap section).
+    [[nodiscard]] uint64_t BlockWritesForTests() const;
+    // Writes every unwritten block now, so a test can read the file's bytes while the object is alive.
+    bool FlushDirtyForTests();
 
 private:
     std::shared_ptr<xstore::PendingMap> pending_;   // see AttachPending; read lock-free on the query path
@@ -474,10 +481,19 @@ private:
     bool WriteFreshHeader(uint16_t row_length, uint32_t tracked_column_count);
     // False if the bloom block or the block_count header write failed.
     bool FlushBlock(uint64_t block_index);
-    void UpdateRowLocked(uint64_t row_index, const std::vector<CatIdxObservation> &observations);
+    // Writes every dirty block, lowest first; false if any write failed (that block stays dirty). mutex_ held.
+    [[nodiscard]] bool FlushAllDirty();
+    // A block of the cache is about to change: counts the write, puts the dirty flag on disk, drops a bitmap section
+    // (it describes rows that are changing), and lists the block as unwritten. mutex_ held.
+    void MarkBlockDirty(uint64_t block_index);
+    // Forgets every cached block without writing it (the file is being truncated or replaced, or is unlinked). mutex_ held.
+    void DropCache();
+    // write_through: write the block before returning (rebuild builders get a failure back); otherwise it is written when it
+    // leaves the cache, at MarkClean / FinishRebuild / AppendBitmapSection, or at destruction.
+    void UpdateRowLocked(uint64_t row_index, const std::vector<CatIdxObservation> &observations, bool write_through);
     // The batch fold shared by UpdateRows and RebuildFoldRows: every row with keep(row) true. mutex_ held.
     template <class Keep>
-    [[nodiscard]] bool FoldBatchLocked(const CatIdxFoldView &view, Keep keep);
+    [[nodiscard]] bool FoldBatchLocked(const CatIdxFoldView &view, Keep keep, bool write_through);
 
     int fd_ = -1;
     CatIdxFileHeader header_;
@@ -491,10 +507,13 @@ private:
     std::unordered_map<uint64_t, std::vector<BloomEntry>> cache_; // block_index -> per-column bloom bytes
     std::vector<uint64_t> lru_order_;
     mutable std::mutex mutex_;
-    uint64_t write_count_ = 0;   // FlushBlock calls, under mutex_
+    uint64_t write_count_ = 0;   // MarkBlockDirty calls, under mutex_
     // Appended last so every older member keeps its offset (hot-path layout unchanged by keep-old).
     std::string path_;                   // set by Open; the keep-old begin creates path_ + ".new"
     std::unique_ptr<CatIdxFile> old_;    // keep-old rebuild only: the old index, until FinishRebuild (under mutex_)
     std::atomic<uint32_t> old_width_{0}; // old_'s width, 0 without old_; written under mutex_, read without it
     std::atomic<uint32_t> width_{0};     // header_.tracked_column_count, see TrackedColumnCount
+    std::unordered_set<uint64_t> dirty_; // cached blocks changed since they were last written, under mutex_
+    uint64_t block_writes_ = 0;          // blocks written to the file, under mutex_
+    size_t cached_bytes_ = 0;            // this object's share of xstore::g_sidecar_cache_bytes, under mutex_
 };
